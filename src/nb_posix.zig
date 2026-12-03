@@ -94,11 +94,9 @@ pub const Stream = union(enum) {
         return switch (self.*) {
             .plain => |*s| s.readNb(out) catch |err| switch (err) {
                 error.SocketError => IoError.SocketError,
-                else => unreachable,
             },
             .tls => |*s| s.readNb(out) catch |err| switch (err) {
                 error.TlsError => IoError.TlsError,
-                else => unreachable,
             },
         };
     }
@@ -107,11 +105,9 @@ pub const Stream = union(enum) {
         return switch (self.*) {
             .plain => |*s| s.writeNb(data) catch |err| switch (err) {
                 error.SocketError => IoError.SocketError,
-                else => unreachable,
             },
             .tls => |*s| s.writeNb(data) catch |err| switch (err) {
                 error.TlsError => IoError.TlsError,
-                else => unreachable,
             },
         };
     }
