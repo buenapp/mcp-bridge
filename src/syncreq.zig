@@ -82,7 +82,7 @@ pub fn request(
 ) Error!http.Response {
     var evp = evport.EvPort.init(alloc) catch |err| switch (err) {
         error.OutOfMemory => return Error.OutOfMemory,
-        else => return Error.EventPortFailed,
+        error.SystemResources => return Error.EventPortFailed,
     };
     defer evp.deinit();
 

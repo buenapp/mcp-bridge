@@ -30,6 +30,12 @@ pub const TlsError = error{
     CredentialAcquire,
 };
 
+/// Errors the established-stream read/write path can return.
+pub const DataError = error{
+    TlsError,
+    OutOfMemory,
+};
+
 /// Non-blocking SChannel client stream. Owns the socket (via `plain`) and
 /// all TLS state. The OVERLAPPED structs live in `plain` — conn-heap-stable.
 pub const TlsNb = struct {
@@ -200,7 +206,7 @@ pub const TlsNb = struct {
 
     /// Read decrypted application data. Draining to .want_read implies the
     /// underlying socket is drained (the completion model's re-arm point).
-    pub fn readNb(self: *TlsNb, out: []u8) TlsError!nb.NbRead {
+    pub fn readNb(self: *TlsNb, out: []u8) DataError!nb.NbRead {
         // Decrypted carryover first.
         if (self.pending.items.len > 0) {
             const n = @min(out.len, self.pending.items.len);
@@ -228,7 +234,7 @@ pub const TlsNb = struct {
         }
     }
 
-    fn tryDecrypt(self: *TlsNb, out: []u8) TlsError!DecryptOutcome {
+    fn tryDecrypt(self: *TlsNb, out: []u8) DataError!DecryptOutcome {
         if (self.enc_buf.items.len == 0) return .need_more;
 
         var bufs = [4]win.SecBuffer{
@@ -295,7 +301,7 @@ pub const TlsNb = struct {
 
     // ------------------------------------------------------------- write --
 
-    fn flushCiphertext(self: *TlsNb) TlsError!nb.Drive {
+    fn flushCiphertext(self: *TlsNb) DataError!nb.Drive {
         while (self.enc_out_off < self.enc_out.items.len) {
             const remaining = self.enc_out.items[self.enc_out_off..];
             switch (self.plain.writeNb(remaining) catch return TlsError.TlsError) {
@@ -312,7 +318,7 @@ pub const TlsNb = struct {
         return .done;
     }
 
-    fn finishWrite(self: *TlsNb) TlsError!nb.NbWrite {
+    fn finishWrite(self: *TlsNb) DataError!nb.NbWrite {
         switch (try self.flushCiphertext()) {
             .done => {
                 const n = self.enc_out_plaintext;
@@ -327,7 +333,7 @@ pub const TlsNb = struct {
     /// Write plaintext; encrypts one SChannel-framed chunk per completed write.
     /// Plaintext is consumed only after all staged ciphertext completes —
     /// retries finish the pending record without encrypting it again.
-    pub fn writeNb(self: *TlsNb, data: []const u8) TlsError!nb.NbWrite {
+    pub fn writeNb(self: *TlsNb, data: []const u8) DataError!nb.NbWrite {
         // Flush pending ciphertext first.
         if (self.enc_out_plaintext != 0) return self.finishWrite();
         switch (try self.flushCiphertext()) {

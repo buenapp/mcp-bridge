@@ -112,7 +112,7 @@ pub const TlsNb = struct {
     /// Read decrypted application data. Draining to .want_read implies the
     /// underlying socket hit EAGAIN (OpenSSL's record layer always reads
     /// the socket dry first), which is what EV_CLEAR requires.
-    pub fn readNb(self: *TlsNb, out: []u8) TlsError!posix.NbRead {
+    pub fn readNb(self: *TlsNb, out: []u8) error{TlsError}!posix.NbRead {
         const ret = c.SSL_read(self.ssl.?, out.ptr, @intCast(out.len));
         if (ret > 0) return .{ .data = @intCast(ret) };
 
@@ -135,7 +135,7 @@ pub const TlsNb = struct {
 
     /// Write plaintext; may consume fewer bytes than given (partial-write
     /// mode). .want_read can occur on post-handshake control messages.
-    pub fn writeNb(self: *TlsNb, data: []const u8) TlsError!posix.NbWrite {
+    pub fn writeNb(self: *TlsNb, data: []const u8) error{TlsError}!posix.NbWrite {
         if (data.len == 0) return .{ .done = 0 };
         const ret = c.SSL_write(self.ssl.?, data.ptr, @intCast(data.len));
         if (ret > 0) return .{ .done = @intCast(ret) };
