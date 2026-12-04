@@ -52,8 +52,6 @@ jobs:
           SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
           SIGN_PFX_B64: ${{ secrets.SIGN_PFX_B64 }}
         run: |
-          doas pkg install -y osslsigncode
-
           PFXFILE=$(mktemp /tmp/mcp-bridge-sign.XXXXXX)
           trap 'rm -f "$PFXFILE"' EXIT
           printf '%s' "$SIGN_PFX_B64" | base64 -d > "$PFXFILE"
