@@ -31,7 +31,16 @@
   `osrelease`/`osreldate` pinned so pkg resolves that userland's ABI.
 - Whenever that workflow is touched, check https://endoflife.date/freebsd
   (`curl -s https://endoflife.date/api/freebsd.json`) and confirm every built
-  version is still supported. Drop EOL point releases, add the current one.
+  version is still supported.
+- Build the OLDEST still-supported point release of each major, never the
+  newest. A package built on a newer point release is refused by pkg on an
+  older one (`is_valid_os_version`: "Newer FreeBSD version for package ...",
+  and the prompt defaults to no when pkg is not interactive); the other
+  direction installs cleanly. So 14.4 stays the build base until it is EOL,
+  and only then does 14.5 take over.
+- Our manifest sets `abi:` explicitly, so pkg records no `FreeBSD_version`
+  annotation and that guard never fires for these packages. The version list
+  is the only thing keeping a wrong-direction build out.
 - Per version the workflow pins `OSRELDATE`, the base OpenSSL `SONAME` and the
   `base.txz` SHA-256 from the release `MANIFEST` on download.freebsd.org.
   Never guess a checksum — the build fails closed on a mismatch.
