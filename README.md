@@ -47,8 +47,12 @@ System-wide, via pkg:
 
 ```sh
 pkg install mcp-bridge                              # PortsPlus repo
-# or, from a downloaded release asset:
-doas pkg add mcp-bridge-<ver>-x86_64-freebsd.pkg
+# or, from a downloaded release asset. Each package links the base OpenSSL
+# of its own major release, so pick the one matching your system:
+doas pkg add mcp-bridge-<ver>-freebsd14.pkg         # FreeBSD 14.x
+doas pkg add mcp-bridge-<ver>-freebsd15.pkg         # FreeBSD 15.x
+# mcp-bridge-<ver>-x86_64-freebsd.pkg is the FreeBSD 15 package under its
+# original name, kept for existing links and scripts.
 ```
 
 Both install `/usr/local/bin/mcp-bridge`.

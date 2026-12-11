@@ -1,0 +1,281 @@
+name: FreeBSD Packages
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# FreeBSD packages are built natively inside one jail per major version.
+# build.zig links BASE OpenSSL by absolute path, and the base soname differs
+# per major version (14.4 -> libssl.so.30, 15.1 -> libssl.so.35), so a single
+# cross-build can never satisfy both. Each jail pins osrelease/osreldate so
+# pkg resolves the matching ABI and package repository for its userland.
+#
+# Jails live under /usr/local/jails and are reused between runs (the zig015
+# package alone is ~2 GB installed). The FreeBSD runner has capacity 1, and
+# this group keeps two runs from touching the same jail tree at once.
+concurrency:
+  group: freebsd-packages
+  cancel-in-progress: false
+
+env:
+  JAIL_ROOT: /usr/local/jails
+
+jobs:
+  freebsd-packages:
+    runs-on: FreeBSD
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build packages (FreeBSD 14.4, 15.1)
+        run: |
+          set -e
+          case "$GITHUB_REF" in
+            refs/tags/v*) VERSION="${GITHUB_REF_NAME#v}" ;;
+            *) VERSION=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon) ;;
+          esac
+          [ -n "$VERSION" ] || { echo "could not resolve version"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "==> version $VERSION"
+
+          CACHE="$HOME/.cache/mcp-bridge"
+          mkdir -p "$CACHE" dist-pkg
+
+          # Tracked files only: keeps .git and any local build cache out of
+          # the jail, and keeps the jail tree byte-identical between runs.
+          git archive --format=tar -o "$CACHE/src.tar" HEAD
+
+          for VER in 14.4 15.1; do
+            case "$VER" in
+              14.4) MAJOR=14; OSRELDATE=1404000; SONAME=libssl.so.30
+                    SHA=769f60a6eea2938ad6b7943cfbcc17dfaf7d1f7ba59a32b869a00349302df853 ;;
+              15.1) MAJOR=15; OSRELDATE=1501000; SONAME=libssl.so.35
+                    SHA=3768988b151c20f965679062b065c63a977d6bbb9f47fd83695ec2c40790c18f ;;
+            esac
+            # Keyed by major version: the package ABI and the base OpenSSL
+            # soname are both major-scoped, so a point release does not need
+            # a fresh 2.5 GB jail.
+            JAIL="mcp-bridge-pkg-$MAJOR"
+            JPATH="$JAIL_ROOT/$JAIL"
+            BASE="$CACHE/base-$VER.txz"
+
+            echo "==> FreeBSD $VER ($JAIL)"
+
+            if [ ! -f "$BASE" ]; then
+              curl -fsSL -o "$BASE.part" \
+                "https://download.freebsd.org/releases/amd64/amd64/$VER-RELEASE/base.txz"
+              mv "$BASE.part" "$BASE"
+            fi
+            GOT=$(sha256 -q "$BASE")
+            [ "$GOT" = "$SHA" ] || { echo "base-$VER.txz checksum mismatch: $GOT"; exit 1; }
+
+            # An interrupted run can leave the jail running and devfs mounted.
+            doas jail -r "$JAIL" 2>/dev/null || true
+            doas umount "$JPATH/dev" 2>/dev/null || true
+
+            if [ ! -x "$JPATH/usr/local/bin/zig" ]; then
+              doas rm -rf "$JPATH"
+              doas mkdir -p "$JPATH"
+              doas tar -xf "$BASE" -C "$JPATH"
+            fi
+            doas cp /etc/resolv.conf "$JPATH/etc/resolv.conf"
+            doas mount -t devfs devfs "$JPATH/dev"
+            doas jail -c name="$JAIL" path="$JPATH" ip4=inherit ip6=inherit \
+              host.hostname="$JAIL" osrelease="$VER-RELEASE" osreldate="$OSRELDATE" \
+              allow.raw_sockets=1 persist
+
+            # zig fetches the born dependency from pacyworld.dev, which is
+            # served by the private Pacy World Root CA, and reads the system
+            # bundle from /etc/ssl/cert.pem. certctl only maintains the hashed
+            # links under /etc/ssl/certs, so the bundle is assembled here from
+            # the base trust store plus the local certs directory.
+            doas mkdir -p "$JPATH/usr/local/share/certs"
+            doas cp .forgejo/pacyworld-root-ca.pem \
+              "$JPATH/usr/local/share/certs/pacyworld-root-ca.pem"
+            doas jexec "$JAIL" certctl rehash
+            doas jexec "$JAIL" sh -c 'find /usr/share/certs/trusted /usr/local/share/certs -name "*.pem" -exec cat {} + > /etc/ssl/cert.pem 2>/dev/null' || true
+            doas jexec "$JAIL" sh -c 'grep -c "BEGIN CERTIFICATE" /etc/ssl/cert.pem'
+
+            if ! doas jexec "$JAIL" sh -c 'command -v zig > /dev/null'; then
+              doas jexec "$JAIL" pkg install -y zig015
+            fi
+            doas jexec "$JAIL" zig version
+
+            # Reuse the runner's package cache for the dependencies this
+            # project declares, so the jail only needs pacyworld.dev for a
+            # dependency that is not already cached on the runner.
+            for dep in $(sed -n 's/.*\.hash = "\([^"]*\)".*/\1/p' build.zig.zon); do
+              if [ -d "$HOME/.cache/zig/p/$dep" ]; then
+                doas mkdir -p "$JPATH/root/.cache/zig/p/$dep"
+                doas cp -R "$HOME/.cache/zig/p/$dep/." "$JPATH/root/.cache/zig/p/$dep/"
+              fi
+            done
+
+            doas rm -rf "$JPATH/usr/src"
+            doas mkdir -p "$JPATH/usr/src"
+            doas tar -xf "$CACHE/src.tar" -C "$JPATH/usr/src"
+
+            # Native build + tests: the jail userland supplies the base
+            # OpenSSL headers and the soname this package must link.
+            doas jexec "$JAIL" sh -c 'cd /usr/src && zig build test'
+            doas jexec "$JAIL" sh -c \
+              'cd /usr/src && zig build -Dtarget=native -Doptimize=ReleaseSafe --prefix /tmp/dist'
+
+            NEEDED=$(doas jexec "$JAIL" readelf -d /tmp/dist/bin/mcp-bridge | grep NEEDED)
+            echo "$NEEDED"
+            echo "$NEEDED" | grep -q "$SONAME"
+            echo "$NEEDED" | grep -q "libcrypto.so.${SONAME#libssl.so.}"
+            # Ports OpenSSL is not certctl-managed and may be absent on a
+            # target system, so it must never be linked.
+            ! echo "$NEEDED" | grep -q "libssl.so.12"
+
+            MANIFEST=$(mktemp /tmp/mcp-bridge-manifest.XXXXXX)
+            {
+              echo "name: mcp-bridge"
+              echo "version: $VERSION"
+              echo "origin: net/mcp-bridge"
+              echo "comment: MCP stdio to HTTP(S) bridge with DANE TLSA verification"
+              echo "maintainer: daniel@morante.net"
+              echo "www: https://pacyworld.dev/buenapp/mcp-bridge"
+              echo "abi: FreeBSD:$MAJOR:amd64"
+              echo "prefix: /usr/local"
+              echo "desc: MCP stdio bridge: connects stdio-only MCP clients to remote MCP servers over HTTP(S) Streamable HTTP transport with DANE TLSA verification and OAuth 2.1 support."
+            } > "$MANIFEST"
+
+            doas jexec "$JAIL" sh -c 'set -e
+              rm -rf /tmp/stage /tmp/out
+              mkdir -p /tmp/stage/usr/local/bin /tmp/out
+              cp /tmp/dist/bin/mcp-bridge /tmp/stage/usr/local/bin/mcp-bridge
+              chmod 555 /tmp/stage/usr/local/bin/mcp-bridge
+              echo bin/mcp-bridge > /tmp/stage/plist'
+            doas cp "$MANIFEST" "$JPATH/tmp/stage/+MANIFEST"
+            rm -f "$MANIFEST"
+
+            # pkg create runs inside the jail so the package is built by the
+            # same pkg that will install it.
+            doas jexec "$JAIL" pkg create -m /tmp/stage/+MANIFEST -p /tmp/stage/plist \
+              -r /tmp/stage -o /tmp/out
+            # pkg writes the manifest as one line of JSON.
+            PKG_MANIFEST=$(doas jexec "$JAIL" sh -c 'tar -xOf /tmp/out/*.pkg +MANIFEST')
+            echo "$PKG_MANIFEST" | grep -oE '"(name|version|abi)":"[^"]*"'
+            echo "$PKG_MANIFEST" | grep -q "\"abi\":\"FreeBSD:$MAJOR:amd64\""
+
+            # Install it back into the jail: proves the package is
+            # well-formed and the binary runs on this userland.
+            doas jexec "$JAIL" pkg delete -y mcp-bridge 2>/dev/null || true
+            doas jexec "$JAIL" pkg add "/tmp/out/mcp-bridge-$VERSION.pkg"
+            doas jexec "$JAIL" /usr/local/bin/mcp-bridge --version
+            doas jexec "$JAIL" pkg delete -y mcp-bridge
+
+            doas cp "$JPATH/tmp/out/mcp-bridge-$VERSION.pkg" \
+              "dist-pkg/mcp-bridge-$VERSION-freebsd$MAJOR.pkg"
+            ls -l "dist-pkg/mcp-bridge-$VERSION-freebsd$MAJOR.pkg"
+          done
+
+      - name: Stop jails
+        if: always()
+        run: |
+          for MAJOR in 14 15; do
+            JAIL="mcp-bridge-pkg-$MAJOR"
+            doas jail -r "$JAIL" 2>/dev/null || true
+            doas umount "$JAIL_ROOT/$JAIL/dev" 2>/dev/null || true
+          done
+
+          # Drop jails for major versions this workflow no longer builds;
+          # each one holds a full zig015 install and the runner shares
+          # /usr/local/jails with every other jail on the host.
+          for d in "$JAIL_ROOT"/mcp-bridge-pkg-*; do
+            [ -d "$d" ] || continue
+            name="${d##*/}"
+            case "$name" in
+              mcp-bridge-pkg-14|mcp-bridge-pkg-15) continue ;;
+            esac
+            echo "==> removing stale jail $name"
+            doas jail -r "$name" 2>/dev/null || true
+            doas umount "$d/dev" 2>/dev/null || true
+            doas chflags -R noschg "$d" 2>/dev/null || true
+            doas rm -rf "$d"
+          done
+
+      # --- Publish to the Forgejo release (only on tag push) ---
+      - name: Publish FreeBSD packages
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          REPO="$GITHUB_REPOSITORY"
+          BASE_URL="$GITHUB_SERVER_URL/api/v1/repos/$REPO"
+          TAG="$GITHUB_REF_NAME"
+          VERSION="${TAG#v}"
+          AUTH="Authorization: token $FORGEJO_TOKEN"
+
+          PRERELEASE=false
+          case "$VERSION" in *-rc*|*-alpha*|*-beta*) PRERELEASE=true ;; esac
+
+          # The Release workflow creates the release for this tag; whichever
+          # of the two runs first creates it, with the same body, so the
+          # release is never left describing only half the assets.
+          TEMPLATE="## MCP Bridge $TAG
+
+          Commit: $GITHUB_SHA
+
+          ### Downloads
+          - **mcp-bridge-${VERSION}-setup.exe** — Windows installer (system-wide or current-user, your choice)
+          - **mcp-bridge-${VERSION}.exe** — standalone Windows binary
+          - **mcp-bridge-${VERSION}-x86_64-freebsd** — FreeBSD binary (base OpenSSL, certctl trust)
+          - **mcp-bridge-${VERSION}-freebsd14.pkg** — FreeBSD 14 package (base OpenSSL 3.0)
+          - **mcp-bridge-${VERSION}-freebsd15.pkg** — FreeBSD 15 package (base OpenSSL 3.5)
+          - **mcp-bridge-${VERSION}-x86_64-freebsd.pkg** — FreeBSD 15 package, legacy name
+          - **mcp-bridge-${VERSION}-x86_64-linux** — Linux binary (glibc, distro OpenSSL 3)
+
+          Windows assets are Authenticode-signed."
+
+          NOTES_FILE="docs/release-notes/${TAG}.md"
+
+          RELEASE_ID=$(curl -s -H "$AUTH" "$BASE_URL/releases/tags/$TAG" | jq -r '.id // empty')
+
+          if [ -n "$RELEASE_ID" ]; then
+            echo "Reusing existing release $RELEASE_ID"
+          else
+            if [ -f "$NOTES_FILE" ]; then
+              BODY=$(cat "$NOTES_FILE")
+              echo "Creating release from $NOTES_FILE"
+            else
+              BODY="$TEMPLATE"
+              echo "Creating release from the generic template"
+            fi
+            jq -n --arg tag "$TAG" --arg body "$BODY" --argjson pre "$PRERELEASE" \
+              '{tag_name: $tag, name: $tag, body: $body, draft: false, prerelease: $pre}' > /tmp/relnew.json
+            RELEASE_ID=$(curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+              --data-binary @/tmp/relnew.json "$BASE_URL/releases" | jq -r '.id // empty')
+            [ -n "$RELEASE_ID" ] || { echo "ERROR: Failed to create release"; exit 1; }
+            echo "Created release $RELEASE_ID"
+          fi
+
+          # Replace an asset of the same name rather than adding a duplicate,
+          # so re-running the workflow for a tag is idempotent.
+          upload_asset() {
+            _path="$1"; _name="$2"
+            _old=$(curl -s -H "$AUTH" "$BASE_URL/releases/$RELEASE_ID/assets" \
+              | jq -r --arg n "$_name" '.[]? | select(.name == $n) | .id' | head -1)
+            if [ -n "$_old" ]; then
+              curl -s -X DELETE -H "$AUTH" "$BASE_URL/releases/$RELEASE_ID/assets/$_old" > /dev/null
+              echo "  replaced $_name"
+            fi
+            curl -s -X POST -H "$AUTH" -H "Content-Type: application/octet-stream" \
+              --data-binary "@$_path" "$BASE_URL/releases/$RELEASE_ID/assets?name=$_name" > /dev/null
+            echo "  uploaded $_name"
+          }
+
+          upload_asset "dist-pkg/mcp-bridge-${VERSION}-freebsd14.pkg" \
+                       "mcp-bridge-${VERSION}-freebsd14.pkg"
+          upload_asset "dist-pkg/mcp-bridge-${VERSION}-freebsd15.pkg" \
+                       "mcp-bridge-${VERSION}-freebsd15.pkg"
+
+          # Legacy name kept so the documented `pkg add` command and any
+          # existing links keep working; FreeBSD 15 is what it always was.
+          cp "dist-pkg/mcp-bridge-${VERSION}-freebsd15.pkg" \
+             "/tmp/mcp-bridge-${VERSION}-x86_64-freebsd.pkg"
+          upload_asset "/tmp/mcp-bridge-${VERSION}-x86_64-freebsd.pkg" \
+                       "mcp-bridge-${VERSION}-x86_64-freebsd.pkg"
