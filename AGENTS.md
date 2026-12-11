@@ -25,6 +25,21 @@
   concurrent responses, 4 MiB backpressure, refusal/truncated peers,
   bounded retries, GET resume and session deletion.
 
+## FreeBSD packages (supported releases change every 6–9 months)
+- `.forgejo/workflows/freebsd-packages.yml` builds one .pkg per FreeBSD major
+  in a jail keyed by major (`mcp-bridge-pkg-14`, `mcp-bridge-pkg-15`), with
+  `osrelease`/`osreldate` pinned so pkg resolves that userland's ABI.
+- Whenever that workflow is touched, check https://endoflife.date/freebsd
+  (`curl -s https://endoflife.date/api/freebsd.json`) and confirm every built
+  version is still supported. Drop EOL point releases, add the current one.
+- Per version the workflow pins `OSRELDATE`, the base OpenSSL `SONAME` and the
+  `base.txz` SHA-256 from the release `MANIFEST` on download.freebsd.org.
+  Never guess a checksum — the build fails closed on a mismatch.
+- A point-release bump keeps the existing jail, which is only re-extracted when
+  zig is missing. Delete `/usr/local/jails/mcp-bridge-pkg-<major>` after a bump
+  so the next run builds against the new base.
+- Ports OpenSSL (`libssl.so.12`) must never be linked; the workflow asserts it.
+
 ## Architecture (post issue #7 rework; event port lives in born since PR #9)
 - Streaming POST responses (issue #30): `PostCtx.stream` (set via
   `Conn.startPostStream`) consults the handler via onStreamHead, delivers
