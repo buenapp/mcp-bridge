@@ -136,33 +136,8 @@ jobs:
           cp dist-linux/bin/mcp-bridge "$JPATH/tmp/"
           doas jexec "$LINUX_JAIL" /tmp/mcp-bridge 2>&1 | head -2 || true
 
-      # --- FreeBSD .pkg (hand-rolled manifest; poudriere builds the ports-
-      # tree package separately) ---
-      - name: Build FreeBSD package (.pkg)
-        run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
-          VERSION="${TAG#v}"
-          STAGE=$(mktemp -d /tmp/mcp-bridge-pkg.XXXXXX)
-          mkdir -p "$STAGE/usr/local/bin"
-          cp dist-freebsd/bin/mcp-bridge "$STAGE/usr/local/bin/mcp-bridge"
-          chmod 555 "$STAGE/usr/local/bin/mcp-bridge"
-          {
-            echo "name: mcp-bridge"
-            echo "version: $VERSION"
-            echo "origin: net/mcp-bridge"
-            echo "comment: MCP stdio to HTTP(S) bridge with DANE TLSA verification"
-            echo "maintainer: daniel@morante.net"
-            echo "www: https://pacyworld.dev/buenapp/mcp-bridge"
-            echo "abi: FreeBSD:15:amd64"
-            echo "prefix: /usr/local"
-            echo "desc: MCP stdio bridge: connects stdio-only MCP clients to remote MCP servers over HTTP(S) Streamable HTTP transport with DANE TLSA verification and OAuth 2.1 support."
-          } > "$STAGE/+MANIFEST"
-          echo "bin/mcp-bridge" > "$STAGE/plist"
-          mkdir -p dist-pkg
-          pkg create -m "$STAGE" -p "$STAGE/plist" -r "$STAGE" -o dist-pkg
-          ls -l dist-pkg/
-          rm -rf "$STAGE"
-
+      # FreeBSD .pkg packages (14.4 and 15.1) are built in per-major-version
+      # jails and published by .forgejo/workflows/freebsd-packages.yml.
       - name: Tear down Linux jail
         if: always()
         run: |
@@ -227,6 +202,9 @@ jobs:
           - **mcp-bridge-${VERSION}-setup.exe** — Windows installer (system-wide or current-user, your choice)
           - **mcp-bridge-${VERSION}.exe** — standalone Windows binary
           - **mcp-bridge-${VERSION}-x86_64-freebsd** — FreeBSD binary (base OpenSSL, certctl trust)
+          - **mcp-bridge-${VERSION}-freebsd14.pkg** — FreeBSD 14 package (base OpenSSL 3.0)
+          - **mcp-bridge-${VERSION}-freebsd15.pkg** — FreeBSD 15 package (base OpenSSL 3.5)
+          - **mcp-bridge-${VERSION}-x86_64-freebsd.pkg** — FreeBSD 15 package, legacy name
           - **mcp-bridge-${VERSION}-x86_64-linux** — Linux binary (glibc, distro OpenSSL 3)
 
           Windows assets are Authenticode-signed."
@@ -284,7 +262,6 @@ jobs:
           upload_asset zig-out/bin/mcp-bridge.exe        "mcp-bridge-${VERSION}.exe"
           upload_asset dist-freebsd/bin/mcp-bridge       "mcp-bridge-${VERSION}-x86_64-freebsd"
           upload_asset dist-linux/bin/mcp-bridge         "mcp-bridge-${VERSION}-x86_64-linux"
-          upload_asset "$(ls dist-pkg/mcp-bridge-*.pkg | head -1)" "mcp-bridge-${VERSION}-x86_64-freebsd.pkg"
 
   # --- Native Linux build + .deb + .rpm on the Ubuntu runner ---
   # (zig deadlocks under the FreeBSD Linuxulator, so Linux builds run

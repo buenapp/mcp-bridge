@@ -25,6 +25,30 @@
   concurrent responses, 4 MiB backpressure, refusal/truncated peers,
   bounded retries, GET resume and session deletion.
 
+## FreeBSD packages (supported releases change every 6–9 months)
+- `.forgejo/workflows/freebsd-packages.yml` builds one .pkg per FreeBSD major
+  in a jail keyed by major (`mcp-bridge-pkg-14`, `mcp-bridge-pkg-15`), with
+  `osrelease`/`osreldate` pinned so pkg resolves that userland's ABI.
+- Whenever that workflow is touched, check https://endoflife.date/freebsd
+  (`curl -s https://endoflife.date/api/freebsd.json`) and confirm every built
+  version is still supported.
+- Build the OLDEST still-supported point release of each major, never the
+  newest. A package built on a newer point release is refused by pkg on an
+  older one (`is_valid_os_version`: "Newer FreeBSD version for package ...",
+  and the prompt defaults to no when pkg is not interactive); the other
+  direction installs cleanly. So 14.4 stays the build base until it is EOL,
+  and only then does 14.5 take over.
+- Our manifest sets `abi:` explicitly, so pkg records no `FreeBSD_version`
+  annotation and that guard never fires for these packages. The version list
+  is the only thing keeping a wrong-direction build out.
+- Per version the workflow pins `OSRELDATE`, the base OpenSSL `SONAME` and the
+  `base.txz` SHA-256 from the release `MANIFEST` on download.freebsd.org.
+  Never guess a checksum — the build fails closed on a mismatch.
+- A point-release bump keeps the existing jail, which is only re-extracted when
+  zig is missing. Delete `/usr/local/jails/mcp-bridge-pkg-<major>` after a bump
+  so the next run builds against the new base.
+- Ports OpenSSL (`libssl.so.12`) must never be linked; the workflow asserts it.
+
 ## Release process and GitHub mirror
 - Forgejo is canonical. Its push mirror copies git branches and tags to GitHub, but it does not copy release objects or release assets.
 - A release is not complete until the GitHub mirror release has been created or updated and its assets verified. Do this after the Forgejo tag workflow is green and the tag is visible on GitHub.

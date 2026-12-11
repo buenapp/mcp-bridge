@@ -1,0 +1,139 @@
+name: FreeBSD Packages
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# FreeBSD packages are built natively inside one jail per major version.
+# build.zig links BASE OpenSSL by absolute path, and the base soname differs
+# per major version (14.4 -> libssl.so.30, 15.1 -> libssl.so.35), so a single
+# cross-build can never satisfy both. Each jail pins osrelease/osreldate so
+# pkg resolves the matching ABI and package repository for its userland.
+#
+# Jails live under /usr/local/jails and are reused between runs (the zig015
+# package alone is ~2 GB installed). The FreeBSD runner has capacity 1, and
+# this group keeps two runs from touching the same jail tree at once.
+concurrency:
+  group: freebsd-packages
+  cancel-in-progress: false
+
+env:
+  JAIL_ROOT: /usr/local/jails
+
+jobs:
+  freebsd-packages:
+    runs-on: FreeBSD
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build packages (FreeBSD 14.4, 15.1)
+        run: sh .forgejo/scripts/build-freebsd-packages.sh
+
+      - name: Stop jails
+        if: always()
+        run: |
+          for MAJOR in 14 15; do
+            JAIL="mcp-bridge-pkg-$MAJOR"
+            doas jail -r "$JAIL" 2>/dev/null || true
+            doas umount "$JAIL_ROOT/$JAIL/dev" 2>/dev/null || true
+          done
+
+          # Drop jails for major versions this workflow no longer builds;
+          # each one holds a full zig015 install and the runner shares
+          # /usr/local/jails with every other jail on the host.
+          for d in "$JAIL_ROOT"/mcp-bridge-pkg-*; do
+            [ -d "$d" ] || continue
+            name="${d##*/}"
+            case "$name" in
+              mcp-bridge-pkg-14|mcp-bridge-pkg-15) continue ;;
+            esac
+            echo "==> removing stale jail $name"
+            doas jail -r "$name" 2>/dev/null || true
+            doas umount "$d/dev" 2>/dev/null || true
+            doas chflags -R noschg "$d" 2>/dev/null || true
+            doas rm -rf "$d"
+          done
+
+      # --- Publish to the Forgejo release (only on tag push) ---
+      - name: Publish FreeBSD packages
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          REPO="$GITHUB_REPOSITORY"
+          BASE_URL="$GITHUB_SERVER_URL/api/v1/repos/$REPO"
+          TAG="$GITHUB_REF_NAME"
+          VERSION="${TAG#v}"
+          AUTH="Authorization: token $FORGEJO_TOKEN"
+
+          PRERELEASE=false
+          case "$VERSION" in *-rc*|*-alpha*|*-beta*) PRERELEASE=true ;; esac
+
+          # The Release workflow creates the release for this tag; whichever
+          # of the two runs first creates it, with the same body, so the
+          # release is never left describing only half the assets.
+          TEMPLATE="## MCP Bridge $TAG
+
+          Commit: $GITHUB_SHA
+
+          ### Downloads
+          - **mcp-bridge-${VERSION}-setup.exe** — Windows installer (system-wide or current-user, your choice)
+          - **mcp-bridge-${VERSION}.exe** — standalone Windows binary
+          - **mcp-bridge-${VERSION}-x86_64-freebsd** — FreeBSD binary (base OpenSSL, certctl trust)
+          - **mcp-bridge-${VERSION}-freebsd14.pkg** — FreeBSD 14 package (base OpenSSL 3.0)
+          - **mcp-bridge-${VERSION}-freebsd15.pkg** — FreeBSD 15 package (base OpenSSL 3.5)
+          - **mcp-bridge-${VERSION}-x86_64-freebsd.pkg** — FreeBSD 15 package, legacy name
+          - **mcp-bridge-${VERSION}-x86_64-linux** — Linux binary (glibc, distro OpenSSL 3)
+
+          Windows assets are Authenticode-signed."
+
+          NOTES_FILE="docs/release-notes/${TAG}.md"
+
+          RELEASE_ID=$(curl -s -H "$AUTH" "$BASE_URL/releases/tags/$TAG" | jq -r '.id // empty')
+
+          if [ -n "$RELEASE_ID" ]; then
+            echo "Reusing existing release $RELEASE_ID"
+          else
+            if [ -f "$NOTES_FILE" ]; then
+              BODY=$(cat "$NOTES_FILE")
+              echo "Creating release from $NOTES_FILE"
+            else
+              BODY="$TEMPLATE"
+              echo "Creating release from the generic template"
+            fi
+            jq -n --arg tag "$TAG" --arg body "$BODY" --argjson pre "$PRERELEASE" \
+              '{tag_name: $tag, name: $tag, body: $body, draft: false, prerelease: $pre}' > /tmp/relnew.json
+            RELEASE_ID=$(curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+              --data-binary @/tmp/relnew.json "$BASE_URL/releases" | jq -r '.id // empty')
+            [ -n "$RELEASE_ID" ] || { echo "ERROR: Failed to create release"; exit 1; }
+            echo "Created release $RELEASE_ID"
+          fi
+
+          # Replace an asset of the same name rather than adding a duplicate,
+          # so re-running the workflow for a tag is idempotent.
+          upload_asset() {
+            _path="$1"; _name="$2"
+            _old=$(curl -s -H "$AUTH" "$BASE_URL/releases/$RELEASE_ID/assets" \
+              | jq -r --arg n "$_name" '.[]? | select(.name == $n) | .id' | head -1)
+            if [ -n "$_old" ]; then
+              curl -s -X DELETE -H "$AUTH" "$BASE_URL/releases/$RELEASE_ID/assets/$_old" > /dev/null
+              echo "  replaced $_name"
+            fi
+            curl -s -X POST -H "$AUTH" -H "Content-Type: application/octet-stream" \
+              --data-binary "@$_path" "$BASE_URL/releases/$RELEASE_ID/assets?name=$_name" > /dev/null
+            echo "  uploaded $_name"
+          }
+
+          upload_asset "dist-pkg/mcp-bridge-${VERSION}-freebsd14.pkg" \
+                       "mcp-bridge-${VERSION}-freebsd14.pkg"
+          upload_asset "dist-pkg/mcp-bridge-${VERSION}-freebsd15.pkg" \
+                       "mcp-bridge-${VERSION}-freebsd15.pkg"
+
+          # Legacy name kept so the documented `pkg add` command and any
+          # existing links keep working; FreeBSD 15 is what it always was.
+          cp "dist-pkg/mcp-bridge-${VERSION}-freebsd15.pkg" \
+             "/tmp/mcp-bridge-${VERSION}-x86_64-freebsd.pkg"
+          upload_asset "/tmp/mcp-bridge-${VERSION}-x86_64-freebsd.pkg" \
+                       "mcp-bridge-${VERSION}-x86_64-freebsd.pkg"
