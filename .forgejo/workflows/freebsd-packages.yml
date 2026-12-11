@@ -85,14 +85,22 @@ jobs:
               allow.raw_sockets=1 persist
 
             # zig fetches the born dependency from pacyworld.dev, which is
-            # served by the private Pacy World Root CA, and reads the system
-            # bundle from /etc/ssl/cert.pem. certctl only maintains the hashed
-            # links under /etc/ssl/certs, so the bundle is assembled here from
-            # the base trust store plus the local certs directory.
-            doas mkdir -p "$JPATH/usr/local/share/certs"
-            doas cp .forgejo/pacyworld-root-ca.pem \
-              "$JPATH/usr/local/share/certs/pacyworld-root-ca.pem"
+            # served by the private Pacy World Root CA. The CA is downloaded
+            # and pinned to the SHA-256 published at
+            # https://www.pacyworld.com/certificate-authority.
+            #
+            # Plain HTTP on purpose: cdn.pacyworld.com is itself signed by the
+            # Pacy World Intermediate CA, so a jail that does not yet trust
+            # the root cannot verify the download over HTTPS. The pinned hash
+            # is the trust anchor, which is what the published bootstrap
+            # instructions rely on.
+            doas jexec "$JAIL" sh -c 'fetch -qo /tmp/ca.crt http://cdn.pacyworld.com/pacyworld.com/ca/alt_ca-morante_root.crt &&
+              [ "$(sha256 -q /tmp/ca.crt)" = "22d07a03345496ea9dc3ee767c991117e355405cab8d13e98d192474ef0296ce" ] &&
+              mv /tmp/ca.crt /usr/share/certs/trusted/alt_ca-morante_root.pem' ||
+              { echo "Pacy World Root CA download failed or SHA-256 mismatch"; exit 1; }
             doas jexec "$JAIL" certctl rehash
+            # certctl only maintains the hashed links under /etc/ssl/certs, so
+            # the bundle zig reads is assembled here from the trust store.
             doas jexec "$JAIL" sh -c 'find /usr/share/certs/trusted /usr/local/share/certs -name "*.pem" -exec cat {} + > /etc/ssl/cert.pem 2>/dev/null' || true
             doas jexec "$JAIL" sh -c 'grep -c "BEGIN CERTIFICATE" /etc/ssl/cert.pem'
 
