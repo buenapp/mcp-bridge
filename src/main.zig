@@ -41,6 +41,7 @@ const proxy = @import("proxy.zig");
 const config_file = @import("config.zig");
 const evport = @import("born");
 const httpc = @import("httpc.zig");
+const AddressCursor = @import("addrs.zig").AddressCursor;
 const build_options = @import("build_options");
 const stdiofwd = @import("stdiofwd.zig");
 
@@ -300,6 +301,7 @@ pub const Bridge = struct {
             self.stdout_q.deinit(self.alloc);
         }
         if (self.fwd) |*f| {
+            f.addrs.deinit();
             // Same rule as the stdio relays above: on Windows these buffers
             // are shared with threads that are still blocked, so only the
             // POSIX ones can be released here.
@@ -360,6 +362,7 @@ pub const Bridge = struct {
         rd_fd: i32 = -1,
         wr_fd: i32 = -1,
         connected: bool = false, // tcp: pending EINPROGRESS confirm
+        addrs: AddressCursor = .{}, // tcp: addresses not tried yet
         write_q: std.ArrayList(u8) = .empty,
         carry: std.ArrayList(u8) = .empty, // remote→client line assembly
         child: ?*std.process.Child = null, // ssh (both OSes)
@@ -539,11 +542,16 @@ pub const Bridge = struct {
         if (platform.is_windows) unreachable; // v1: rejected at parse
         const f = &self.fwd.?;
         ulog.vprint("mcp-bridge: forward stdio+tcp://{s}:{d}\n", .{ t.host, t.port });
-        const addr_list = try std.net.getAddressList(self.alloc, t.host, t.port);
-        defer addr_list.deinit();
-        if (addr_list.addrs.len == 0) return error.ConnectFailed;
+        f.addrs = try AddressCursor.resolve(self.alloc, t.host, t.port);
+        try self.fwdConnectNext();
+    }
+
+    /// Start connecting to the remote's next resolved address, skipping
+    /// those that fail at once. Returns the last error when none is left.
+    fn fwdConnectNext(self: *Bridge) !void {
+        const f = &self.fwd.?;
         var last_err: anyerror = error.ConnectFailed;
-        for (addr_list.addrs) |addr| {
+        while (f.addrs.next()) |addr| {
             const s = std.posix.socket(addr.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK, 0) catch continue;
             std.posix.connect(s, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
                 error.WouldBlock => { // EINPROGRESS: confirm on first writable event
@@ -563,10 +571,27 @@ pub const Bridge = struct {
             f.rd_fd = s;
             f.wr_fd = s;
             f.connected = true;
+            f.addrs.deinit();
             self.evp.monitorRead(s, @as(?*anyopaque, &remote_sentinel));
             return;
         }
         return last_err;
+    }
+
+    /// The pending connect failed: close its socket and try the next
+    /// address, or report the remote as closed when none is left.
+    fn fwdConnectFailed(self: *Bridge) void {
+        const f = &self.fwd.?;
+        self.evp.purgeFd(f.rd_fd);
+        std.posix.close(f.rd_fd);
+        f.rd_fd = -1;
+        f.wr_fd = -1;
+        self.fwdConnectNext() catch {
+            self.fwdRemoteClosed("connect failed");
+            return;
+        };
+        // An immediate connect produces no completion event.
+        if (f.connected) self.fwdDrainWrites();
     }
 
     /// Windows: build the pipe that becomes the ssh child's stdin.
@@ -710,14 +735,15 @@ pub const Bridge = struct {
             // EINPROGRESS connect resolution.
             var so_error: c_int = 0;
             std.posix.getsockopt(f.rd_fd, std.posix.SOL.SOCKET, std.posix.SO.ERROR, std.mem.asBytes(&so_error)) catch {
-                self.fwdRemoteClosed("connect failed");
+                self.fwdConnectFailed();
                 return;
             };
             if (so_error != 0) {
-                self.fwdRemoteClosed("connect failed");
+                self.fwdConnectFailed();
                 return;
             }
             f.connected = true;
+            f.addrs.deinit();
             self.evp.monitorRead(f.rd_fd, @as(?*anyopaque, &remote_sentinel));
             self.fwdDrainWrites();
         }
@@ -1318,7 +1344,7 @@ pub const Bridge = struct {
                 continue;
             }
             if (!conn.reap_closed) {
-                self.evp.purgeFd(conn.fd());
+                conn.purgeEvents();
                 conn.reapClose(); // closeNotify + cancel + close fd/socket
                 conn.reap_closed = true;
             }

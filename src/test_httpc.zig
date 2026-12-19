@@ -483,6 +483,37 @@ test "httpc post: connect failure surfaces via onEnd" {
     try std.testing.expectEqual(error.ConnectFailed, ctx.end_err.?);
 }
 
+test "httpc connect: a refused address falls back to the next one" {
+    const alloc = std.testing.allocator;
+    var mock = try Mock.startOnLastLocalhost(alloc) orelse return error.SkipZigTest;
+    try mock.spawn(mockJsonMain);
+    defer mock.releaseAndJoin();
+
+    var evp = try evport.EvPort.init(alloc);
+    defer evp.deinit();
+    var ctx = Ctx{ .alloc = alloc };
+    defer ctx.deinit();
+
+    const target: http.Target = .{ .secure = false, .host = "localhost", .port = mock.port(), .path = "/" };
+    const req = try httpc.buildRequest(alloc, "POST", target.path, target.host, "application/json", "application/json", &.{}, "{}");
+    const conn = try httpc.Conn.startPost(alloc, &evp, harness(&ctx), target, req, "1", "{}", null);
+    defer reap(conn);
+    try runToDone(&evp, &ctx);
+
+    try std.testing.expectEqual(null, ctx.end_err);
+    try std.testing.expectEqual(200, ctx.resp_status);
+    try std.testing.expectEqual(null, conn.addrs.list);
+}
+
+test "syncreq: ConnectFailed once every address refused" {
+    const alloc = std.testing.allocator;
+    var mock = try Mock.startOnLastLocalhost(alloc) orelse return error.SkipZigTest;
+    const target: http.Target = .{ .secure = false, .host = "localhost", .port = mock.port(), .path = "/" };
+    mock.join(); // closes the listener
+
+    try std.testing.expectError(error.ConnectFailed, syncreq.request(alloc, "GET", target, "application/json", null, &.{}, null, null));
+}
+
 // Request buffer ownership. std.testing.allocator fails a test that leaks
 // or frees twice.
 
@@ -497,7 +528,7 @@ test "syncreq: a request that fails after connecting frees its buffer once" {
     const alloc = std.testing.allocator;
     var mock = try Mock.start(alloc);
     try mock.spawn(mockCloseMain);
-    defer mock.join();
+    defer mock.releaseAndJoin();
 
     const target: http.Target = .{ .secure = false, .host = "127.0.0.1", .port = mock.port(), .path = "/" };
     const result = syncreq.request(alloc, "GET", target, "application/json", null, &.{}, null, null);
@@ -585,7 +616,7 @@ test "httpc reuse: the new request replaces the previous buffer" {
     const alloc = std.testing.allocator;
     var mock = try Mock.start(alloc);
     try mock.spawn(mockTwoResponsesMain);
-    defer mock.join();
+    defer mock.releaseAndJoin();
 
     var evp = try evport.EvPort.init(alloc);
     defer evp.deinit();

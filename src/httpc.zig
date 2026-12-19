@@ -30,6 +30,7 @@ const http = @import("http.zig");
 const mcp = @import("mcp.zig");
 const sse = @import("sse.zig");
 const nb = if (platform.is_windows) @import("nb_win.zig") else @import("nb_posix.zig");
+const addrs = @import("addrs.zig");
 const proxy = @import("proxy.zig");
 const ulog = @import("ulog.zig");
 
@@ -298,6 +299,8 @@ pub const Conn = struct {
     target: http.Target,
 
     stream: nb.Stream = undefined,
+    /// Addresses not tried yet; freed once connected.
+    addrs: addrs.AddressCursor = .{},
     state: State = .connecting,
     /// Marked by close(); the core reaps at end of batch.
     closing: bool = false,
@@ -439,17 +442,39 @@ pub const Conn = struct {
         const connect_port = if (px) |p| p.port else target.port;
         if (px != null and !target.secure) rewriteAbsoluteForm(conn);
 
-        nb.Stream.startConnectInto(&conn.stream, alloc, connect_host, connect_port, evp, conn) catch return Error.ConnectFailed;
-
-        // Persistent edge-triggered read interest for the conn's whole
-        // life; one-shot write interest for connect completion (the event
-        // port dedups write arms). IOCP skips these registrations — the
-        // association + in-flight connect happened inside startConnectInto.
-        if (!platform.is_windows) {
-            evp.monitorRead(conn.stream.fd(), conn);
-            evp.wantWrite(conn.stream.fd(), conn);
-        }
+        ulog.vprint("mcp-bridge: [tcp] resolving {s}:{d}\n", .{ connect_host, connect_port });
+        conn.addrs = addrs.AddressCursor.resolve(alloc, connect_host, connect_port) catch return Error.ConnectFailed;
+        try conn.connectNext();
         return conn;
+    }
+
+    /// Start connecting to the next resolved address, skipping those that
+    /// fail at once. ConnectFailed when none is left; the stream then holds
+    /// no socket.
+    fn connectNext(self: *Conn) Error!void {
+        while (self.addrs.next()) |addr| {
+            ulog.vprint("mcp-bridge: [tcp] connecting to {f}\n", .{addr});
+            const born_addr = addrs.toBorn(addr) orelse continue;
+            self.stream.startConnectAddrInto(born_addr, self.evp, self) catch continue;
+
+            // Persistent edge-triggered read interest for the socket's whole
+            // life; one-shot write interest for connect completion (the event
+            // port dedups write arms). IOCP skips these registrations: the
+            // connect call associated the socket and posted the operation.
+            if (!platform.is_windows) {
+                self.evp.monitorRead(self.fd(), self);
+                self.evp.wantWrite(self.fd(), self);
+            }
+            return;
+        }
+        return Error.ConnectFailed;
+    }
+
+    /// Drop staged registrations before the socket closes. No-op without one.
+    pub fn purgeEvents(self: *Conn) void {
+        if (platform.is_windows) return; // IOCP has no registrations
+        if (self.fd() < 0) return;
+        self.evp.purgeFd(self.fd());
     }
 
     pub fn fd(self: *Conn) nb.Fd {
@@ -472,6 +497,7 @@ pub const Conn = struct {
 
     /// Memory free (core reap point, after event handling).
     pub fn deinitMem(self: *Conn) void {
+        self.addrs.deinit();
         self.wq.deinit(self.alloc);
         self.in.deinit(self.alloc);
         self.body.deinit(self.alloc);
@@ -594,9 +620,15 @@ pub const Conn = struct {
         if (!self.write_ready) return false;
         self.write_ready = false;
         self.stream.connectDone() catch {
-            self.fail(error.ConnectFailed);
+            // Write interest is one-shot, so the failed socket has no second
+            // write event that could pass for the next one's completion.
+            self.purgeEvents();
+            self.stream.deinit();
+            self.read_ready = false;
+            self.connectNext() catch self.fail(error.ConnectFailed);
             return true;
         };
+        self.addrs.deinit();
         // Proxied https target: tunnel first (CONNECT), then TLS to the
         // ORIGIN through the tunnel.
         if (self.proxy_ep != null and self.target.secure) {
