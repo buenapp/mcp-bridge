@@ -128,12 +128,33 @@ pub const Mock = struct {
         return .{ .alloc = alloc, .server = try addr.listen(.{}) };
     }
 
+    /// Listen only on the last address `localhost` resolves to, so a client
+    /// connecting by name is refused by every earlier one. Null when there
+    /// is only one address.
+    pub fn startOnLastLocalhost(alloc: std.mem.Allocator) !?Mock {
+        const list = try std.net.getAddressList(alloc, "localhost", 0);
+        defer list.deinit();
+        if (list.addrs.len < 2) return null;
+        const last = list.addrs[list.addrs.len - 1];
+        return .{ .alloc = alloc, .server = try last.listen(.{}) };
+    }
+
     pub fn port(self: *const Mock) u16 {
         return self.server.listen_address.getPort();
     }
 
     pub fn spawn(self: *Mock, comptime handler: fn (*Mock) void) !void {
         self.thread = try std.Thread.spawn(.{}, handler, .{self});
+    }
+
+    /// join() for a test whose client may never have connected: a throwaway
+    /// connection ends a pending accept(), so a failing test cannot hang.
+    pub fn releaseAndJoin(self: *Mock) void {
+        if (std.net.tcpConnectToAddress(self.server.listen_address)) |stream| {
+            var s = stream;
+            sockClose(&s);
+        } else |_| {}
+        self.join();
     }
 
     pub fn join(self: *Mock) void {

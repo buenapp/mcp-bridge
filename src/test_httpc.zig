@@ -8,6 +8,7 @@ const http = @import("http.zig");
 const httpc = @import("httpc.zig");
 const evport = @import("born");
 const sse = @import("sse.zig");
+const syncreq = @import("syncreq.zig");
 
 const testkit = @import("testkit.zig");
 const Req = testkit.Req;
@@ -480,4 +481,161 @@ test "httpc post: connect failure surfaces via onEnd" {
 
     try std.testing.expect(ctx.ended);
     try std.testing.expectEqual(error.ConnectFailed, ctx.end_err.?);
+}
+
+test "httpc connect: a refused address falls back to the next one" {
+    const alloc = std.testing.allocator;
+    var mock = try Mock.startOnLastLocalhost(alloc) orelse return error.SkipZigTest;
+    try mock.spawn(mockJsonMain);
+    defer mock.releaseAndJoin();
+
+    var evp = try evport.EvPort.init(alloc);
+    defer evp.deinit();
+    var ctx = Ctx{ .alloc = alloc };
+    defer ctx.deinit();
+
+    const target: http.Target = .{ .secure = false, .host = "localhost", .port = mock.port(), .path = "/" };
+    const req = try httpc.buildRequest(alloc, "POST", target.path, target.host, "application/json", "application/json", &.{}, "{}");
+    const conn = try httpc.Conn.startPost(alloc, &evp, harness(&ctx), target, req, "1", "{}", null);
+    defer reap(conn);
+    try runToDone(&evp, &ctx);
+
+    try std.testing.expectEqual(null, ctx.end_err);
+    try std.testing.expectEqual(200, ctx.resp_status);
+    try std.testing.expectEqual(null, conn.addrs.list);
+}
+
+test "syncreq: ConnectFailed once every address refused" {
+    const alloc = std.testing.allocator;
+    var mock = try Mock.startOnLastLocalhost(alloc) orelse return error.SkipZigTest;
+    const target: http.Target = .{ .secure = false, .host = "localhost", .port = mock.port(), .path = "/" };
+    mock.join(); // closes the listener
+
+    try std.testing.expectError(error.ConnectFailed, syncreq.request(alloc, "GET", target, "application/json", null, &.{}, null, null));
+}
+
+// Request buffer ownership. std.testing.allocator fails a test that leaks
+// or frees twice.
+
+fn mockCloseMain(mock: *Mock) void {
+    var c = mock.server.accept() catch return;
+    defer sockClose(&c.stream);
+    var req = readRequest(mock.alloc, &c.stream) catch return;
+    req.deinit(mock.alloc);
+}
+
+test "syncreq: a request that fails after connecting frees its buffer once" {
+    const alloc = std.testing.allocator;
+    var mock = try Mock.start(alloc);
+    try mock.spawn(mockCloseMain);
+    defer mock.releaseAndJoin();
+
+    const target: http.Target = .{ .secure = false, .host = "127.0.0.1", .port = mock.port(), .path = "/" };
+    const result = syncreq.request(alloc, "GET", target, "application/json", null, &.{}, null, null);
+    if (result) |resp| {
+        var r = resp;
+        r.deinit(alloc);
+        return error.TestExpectedError;
+    } else |_| {}
+}
+
+test "httpc start: every allocation failure frees the request once" {
+    const alloc = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(.{});
+    defer server.deinit();
+    const target: http.Target = .{ .secure = false, .host = "127.0.0.1", .port = server.listen_address.getPort(), .path = "/" };
+
+    const fail_index_max = 32;
+    for (0..fail_index_max) |fail_index| {
+        var evp = try evport.EvPort.init(alloc);
+        defer evp.deinit();
+        var ctx = Ctx{ .alloc = alloc };
+        defer ctx.deinit();
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{});
+        const fa = failing.allocator();
+        const req = try httpc.buildRequest(fa, "POST", target.path, target.host, "application/json", "application/json", &.{}, "{}");
+        failing.fail_index = failing.alloc_index + fail_index;
+
+        const conn = httpc.Conn.startPost(fa, &evp, harness(&ctx), target, req, "1", "{}", null) catch {
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            continue;
+        };
+        reap(conn);
+        try std.testing.expect(fail_index >= 3); // id, line and conn each failed once
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+const IdleCtx = struct {
+    responses: u8 = 0,
+    failed: bool = false,
+
+    fn onResponse(ctx: *anyopaque, conn: *httpc.Conn, resp: http.Response) void {
+        const self: *IdleCtx = @ptrCast(@alignCast(ctx));
+        var r = resp;
+        r.deinit(conn.alloc);
+        self.responses += 1;
+        conn.makeIdle();
+    }
+
+    fn onEnd(ctx: *anyopaque, conn: *httpc.Conn, _: ?anyerror) void {
+        const self: *IdleCtx = @ptrCast(@alignCast(ctx));
+        self.failed = true;
+        conn.close();
+    }
+
+    fn pump(self: *IdleCtx, evp: *evport.EvPort, responses: u8) !void {
+        var events: [16]evport.Event = undefined;
+        while (self.responses < responses and !self.failed) {
+            const n = try evp.wait(&events, 10_000);
+            if (n == 0) return error.TestTimedOut;
+            for (events[0..n]) |ev| {
+                const conn: *httpc.Conn = @ptrCast(@alignCast(ev.udata orelse continue));
+                conn.onEvent(ev);
+            }
+        }
+        try std.testing.expect(!self.failed);
+    }
+};
+
+fn mockTwoResponsesMain(mock: *Mock) void {
+    var c = mock.server.accept() catch return;
+    defer sockClose(&c.stream);
+    for (0..2) |_| {
+        var req = readRequest(mock.alloc, &c.stream) catch return;
+        req.deinit(mock.alloc);
+        writeAll(&c.stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}") catch return;
+    }
+    drainUntilClose(&c.stream);
+}
+
+test "httpc reuse: the new request replaces the previous buffer" {
+    const alloc = std.testing.allocator;
+    var mock = try Mock.start(alloc);
+    try mock.spawn(mockTwoResponsesMain);
+    defer mock.releaseAndJoin();
+
+    var evp = try evport.EvPort.init(alloc);
+    defer evp.deinit();
+    var ctx: IdleCtx = .{};
+    const handler: httpc.Handler = .{
+        .ctx = &ctx,
+        .onResponse = IdleCtx.onResponse,
+        .onStreamHead = onStreamHead,
+        .onEvent = onEvent,
+        .onEnd = IdleCtx.onEnd,
+    };
+    const target: http.Target = .{ .secure = false, .host = "127.0.0.1", .port = mock.port(), .path = "/" };
+
+    const first = try httpc.buildRequest(alloc, "POST", target.path, target.host, "application/json", "application/json", &.{}, "{}");
+    const conn = try httpc.Conn.startPost(alloc, &evp, handler, target, first, null, null, null);
+    defer reap(conn);
+    try ctx.pump(&evp, 1);
+
+    const second = try httpc.buildRequest(alloc, "POST", target.path, target.host, "application/json", "application/json", &.{}, "{}");
+    try conn.reuseForPost(second, null, "{}");
+    try ctx.pump(&evp, 2);
 }

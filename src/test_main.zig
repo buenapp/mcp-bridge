@@ -21,6 +21,7 @@ comptime {
     _ = ulog;
     _ = test_transport;
     _ = stdiofwd;
+    _ = @import("addrs.zig");
     // Backend tests live in the per-platform files; reference the ones for
     // this host so their tests are discovered.
     // Event port tests live in born and run in that repo's own suite.

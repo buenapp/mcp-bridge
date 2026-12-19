@@ -61,9 +61,12 @@ pub const Stream = union(enum) {
         };
     }
 
-    pub fn startConnectInto(self: *Stream, alloc: std.mem.Allocator, host: []const u8, port: u16, evp: *evport.EvPort, key: ?*anyopaque) IoError!void {
+    /// Start an overlapped connect to one resolved address. Overwrites
+    /// `self`, which must have no op in flight; on failure it holds no
+    /// socket.
+    pub fn startConnectAddrInto(self: *Stream, addr: evport.socket.Address, evp: *evport.EvPort, key: ?*anyopaque) IoError!void {
         self.* = .{ .plain = .{} };
-        return self.plain.startConnectInto(alloc, host, port, evp, key);
+        return self.plain.startConnectAddrInto(addr, evp, key);
     }
 
     pub fn connectDone(self: *Stream) IoError!void {
