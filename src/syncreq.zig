@@ -95,11 +95,13 @@ pub fn request(
         .onEnd = onEnd,
     };
 
-    var req = try httpc.buildRequest(alloc, method, target.path, target.host, accept, content_type, extra_headers, body);
-    errdefer req.deinit(alloc);
-
+    const req = try httpc.buildRequest(alloc, method, target.path, target.host, accept, content_type, extra_headers, body);
     const conn = try httpc.Conn.startPost(alloc, &evp, handler, target, req, null, null, verifier);
-    // No conn registry here: this private loop reaps directly once done.
+    // No conn registry here: this function reaps the conn on every exit.
+    defer {
+        conn.reapClose();
+        conn.deinitMem();
+    }
 
     var events: [16]evport.Event = undefined;
     while (!ctx.done) {
@@ -116,9 +118,6 @@ pub fn request(
             }
         }
     }
-
-    conn.reapClose();
-    conn.deinitMem();
 
     if (ctx.err) |e| {
         return switch (e) {

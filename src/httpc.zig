@@ -64,6 +64,17 @@ pub const State = enum {
 pub const Role = union(enum) {
     post: PostCtx,
     sse_get,
+
+    /// Free the strings the role owns.
+    pub fn deinit(self: Role, alloc: std.mem.Allocator) void {
+        switch (self) {
+            .post => |p| {
+                if (p.expect_id) |e| alloc.free(e);
+                if (p.line) |l| alloc.free(l);
+            },
+            .sse_get => {},
+        }
+    }
 };
 
 pub const PostCtx = struct {
@@ -337,7 +348,10 @@ pub const Conn = struct {
 
     // ------------------------------------------------------------ setup ----
 
-    /// Create + start a POST conn. `request` is moved (conn frees it).
+    // Every start function and reuseForPost takes ownership of `request`,
+    // and frees it on failure too: callers never free it after the call.
+
+    /// Create + start a POST conn. `request` is moved.
     /// expect_id/line are duped. verifier: required for https targets.
     pub fn startPost(
         alloc: std.mem.Allocator,
@@ -349,9 +363,11 @@ pub const Conn = struct {
         line: ?[]const u8,
         verifier: ?*platform.Verifier,
     ) Error!*Conn {
-        // Dupes are owned by the block only until the role is assembled;
-        // on start() failure its own errdefer (deinitMem) frees them.
+        // The block owns the request and the dupes until the role is
+        // assembled; start() owns them from there.
         const role = blk: {
+            var owned_request = request;
+            errdefer owned_request.deinit(alloc);
             const eid: ?[]u8 = if (expect_id) |e| alloc.dupe(u8, e) catch return Error.OutOfMemory else null;
             errdefer if (eid) |e| alloc.free(e);
             const ln: ?[]u8 = if (line) |l| alloc.dupe(u8, l) catch return Error.OutOfMemory else null;
@@ -364,8 +380,8 @@ pub const Conn = struct {
     /// Create + start a streaming POST conn (issue #30): the SSE-framed
     /// response is delivered whole to the handler's onEvent, the head is
     /// consulted via onStreamHead (call proceedStream() or close()), and
-    /// stream end is a clean onEnd(null). `request` is moved (conn frees
-    /// it). verifier: required for https targets.
+    /// stream end is a clean onEnd(null). `request` is moved.
+    /// verifier: required for https targets.
     pub fn startPostStream(
         alloc: std.mem.Allocator,
         evp: *evport.EvPort,
@@ -377,7 +393,7 @@ pub const Conn = struct {
         return start(alloc, evp, handler, target, request, .{ .post = .{ .stream = true } }, verifier);
     }
 
-    /// Create + start a long-lived GET stream conn.
+    /// Create + start a long-lived GET stream conn. `request` is moved.
     pub fn startStreamGet(
         alloc: std.mem.Allocator,
         evp: *evport.EvPort,
@@ -398,7 +414,12 @@ pub const Conn = struct {
         role: Role,
         verifier: ?*platform.Verifier,
     ) Error!*Conn {
-        const conn = alloc.create(Conn) catch return Error.OutOfMemory;
+        const conn = alloc.create(Conn) catch {
+            var owned_request = request;
+            owned_request.deinit(alloc);
+            role.deinit(alloc);
+            return Error.OutOfMemory;
+        };
         conn.* = .{
             .alloc = alloc,
             .evp = evp,
@@ -457,13 +478,7 @@ pub const Conn = struct {
         self.decoded.deinit(self.alloc);
         if (self.head) |*h| h.deinit(self.alloc);
         if (self.parser) |*p| p.deinit();
-        switch (self.role) {
-            .post => |*p| {
-                if (p.expect_id) |e| self.alloc.free(e);
-                if (p.line) |l| self.alloc.free(l);
-            },
-            .sse_get => {},
-        }
+        self.role.deinit(self.alloc);
         self.alloc.destroy(self);
     }
 
@@ -511,6 +526,9 @@ pub const Conn = struct {
 
     /// Reuse an idle conn for a new POST. `request` is moved.
     pub fn reuseForPost(self: *Conn, request: std.ArrayList(u8), expect_id: ?[]const u8, line: ?[]const u8) Error!void {
+        // makeIdle keeps the previous request's buffer; this one replaces it.
+        self.wq.deinit(self.alloc);
+        self.wq = request;
         switch (self.role) {
             .post => |*p| {
                 p.expect_id = if (expect_id) |e| self.alloc.dupe(u8, e) catch return Error.OutOfMemory else null;
@@ -518,7 +536,6 @@ pub const Conn = struct {
             },
             .sse_get => unreachable,
         }
-        self.wq = request;
         self.state = .writing;
         self.drive();
     }

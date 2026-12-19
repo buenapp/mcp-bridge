@@ -1563,11 +1563,10 @@ pub const Bridge = struct {
             return;
         };
 
-        var req = httpc.buildRequest(self.alloc, "POST", t.path, t.host, "application/json, text/event-stream", "application/json", headers.items, line) catch {
+        const req = httpc.buildRequest(self.alloc, "POST", t.path, t.host, "application/json, text/event-stream", "application/json", headers.items, line) catch {
             self.writeTransportError(mcp.getRequestId(line), "OutOfMemory");
             return;
         };
-        errdefer req.deinit(self.alloc);
 
         if (self.idle_conn) |ic| {
             self.idle_conn = null;
@@ -1778,8 +1777,7 @@ pub const Bridge = struct {
         defer if (auth_hdr) |h| self.alloc.free(h);
         self.buildHeaders(&headers, &session_hdr, &auth_hdr) catch return;
 
-        var req = httpc.buildRequest(self.alloc, "DELETE", t.path, t.host, "application/json", null, headers.items, null) catch return;
-        errdefer req.deinit(self.alloc);
+        const req = httpc.buildRequest(self.alloc, "DELETE", t.path, t.host, "application/json", null, headers.items, null) catch return;
         const conn = httpc.Conn.startPost(self.alloc, &self.evp, self.handler(), t, req, null, null, self.verifier) catch return;
         self.delete_conn = conn;
         self.trackConn(conn);
@@ -2180,14 +2178,13 @@ pub const Bridge = struct {
             return;
         };
 
-        var req = httpc.buildRequest(self.alloc, "POST", ep.path, ep.host, "application/json, text/event-stream", "application/json", headers.items, line) catch {
+        const req = httpc.buildRequest(self.alloc, "POST", ep.path, ep.host, "application/json, text/event-stream", "application/json", headers.items, line) catch {
             if (rid != null and is_request) {
                 if (self.leg_pending.fetchRemove(rid.?)) |kv| self.alloc.free(kv.key);
                 self.writeTransportError(rid, "OutOfMemory");
             }
             return;
         };
-        errdefer req.deinit(self.alloc);
 
         const conn = httpc.Conn.startPost(self.alloc, &self.evp, self.handler(), ep, req, null, line, null) catch |err| {
             if (rid != null and is_request) {
@@ -2307,11 +2304,10 @@ pub const Bridge = struct {
             self.legacyPostFailed(line, "OutOfMemory");
             return;
         };
-        var req = httpc.buildRequest(self.alloc, "POST", ep.path, ep.host, "application/json, text/event-stream", "application/json", headers.items, line) catch {
+        const req = httpc.buildRequest(self.alloc, "POST", ep.path, ep.host, "application/json, text/event-stream", "application/json", headers.items, line) catch {
             self.legacyPostFailed(line, "OutOfMemory");
             return;
         };
-        errdefer req.deinit(self.alloc);
         const conn = httpc.Conn.startPost(self.alloc, &self.evp, self.handler(), ep, req, null, line, null) catch |err| {
             self.legacyPostFailed(line, @errorName(err));
             return;
