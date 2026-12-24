@@ -130,6 +130,54 @@ fn mockFwdLateReplyMain(mock: *Mock) void {
     writeAll(&c.stream, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"late\":true}}\n") catch return;
 }
 
+test "forward stdio+tcp: a refused address falls back to the next one" {
+    const alloc = std.testing.allocator;
+    var mock = try Mock.startOnLastLocalhost(alloc) orelse return error.SkipZigTest;
+    try mock.spawn(mockFwdLateReplyMain);
+    defer mock.releaseAndJoin();
+
+    var collector = Collector{ .alloc = alloc };
+    defer collector.deinit();
+
+    const url = try std.fmt.allocPrint(alloc, "stdio+tcp://localhost:{d}", .{mock.port()});
+    defer alloc.free(url);
+    const ft = (try stdiofwd.parse(alloc, url, &.{})).?;
+
+    var cfg = Config{ .target = undefined, .url = url };
+    var bridge = try Bridge.init(alloc, &cfg, collector.out(), null);
+    defer bridge.deinit();
+    try bridge.startForward(ft);
+
+    // Queued while the first address is still being tried.
+    bridge.injectLine("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}");
+    bridge.stdinEof();
+    try std.testing.expect(waitFor(&bridge, &collector, "\"id\":7,\"result\":{\"late\":true}"));
+    try std.testing.expect(bridge.fwd.?.exit_status == 0);
+}
+
+test "forward stdio+tcp: every address refused ends the session" {
+    const alloc = std.testing.allocator;
+    var mock = try Mock.startOnLastLocalhost(alloc) orelse return error.SkipZigTest;
+    const url = try std.fmt.allocPrint(alloc, "stdio+tcp://localhost:{d}", .{mock.port()});
+    defer alloc.free(url);
+    mock.join(); // closes the listener
+    const ft = (try stdiofwd.parse(alloc, url, &.{})).?;
+
+    var collector = Collector{ .alloc = alloc };
+    defer collector.deinit();
+    var cfg = Config{ .target = undefined, .url = url };
+    var bridge = try Bridge.init(alloc, &cfg, collector.out(), null);
+    defer bridge.deinit();
+    // A refusal can surface in the call or on the event port.
+    bridge.startForward(ft) catch return;
+    try std.testing.expect(stepUntil(&bridge, struct {
+        fn f(b: *Bridge) bool {
+            return b.isDone();
+        }
+    }.f));
+    try std.testing.expect(bridge.fwd.?.exit_status == 1);
+}
+
 test "forward stdio+tcp: stdin EOF half-closes, late reply still delivered" {
     var gpa_state = std.heap.GeneralPurposeAllocator(.{ .thread_safe = true }){};
     defer if (gpa_state.deinit() == .leak) @panic("memory leak");

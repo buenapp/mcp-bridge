@@ -17,14 +17,12 @@
 // posting to the loop's IOCP (see main.zig).
 
 const std = @import("std");
-const windows = std.os.windows;
-const win = @import("win.zig");
 const platform = @import("platform.zig");
 const evport = @import("born");
 const schannel = @import("schannel.zig");
 
 pub const TlsNb = schannel.TlsNb;
-pub const Fd = win.SOCKET;
+pub const Fd = evport.windows.SOCKET;
 
 /// Same outcome shapes as the POSIX nb layer.
 pub const NbRead = evport.socket.NbRead;
@@ -56,16 +54,19 @@ pub const Stream = union(enum) {
     plain: PlainNb,
     tls: TlsNb,
 
-    pub fn fd(self: *const Stream) win.SOCKET {
+    pub fn fd(self: *const Stream) Fd {
         return switch (self.*) {
             .plain => |*s| s.sock,
             .tls => |*s| s.plain.sock,
         };
     }
 
-    pub fn startConnectInto(self: *Stream, alloc: std.mem.Allocator, host: []const u8, port: u16, evp: *evport.EvPort, key: ?*anyopaque) IoError!void {
+    /// Start an overlapped connect to one resolved address. Overwrites
+    /// `self`, which must have no op in flight; on failure it holds no
+    /// socket.
+    pub fn startConnectAddrInto(self: *Stream, addr: evport.socket.Address, evp: *evport.EvPort, key: ?*anyopaque) IoError!void {
         self.* = .{ .plain = .{} };
-        return self.plain.startConnectInto(alloc, host, port, evp, key);
+        return self.plain.startConnectAddrInto(addr, evp, key);
     }
 
     pub fn connectDone(self: *Stream) IoError!void {
@@ -109,7 +110,7 @@ pub const Stream = union(enum) {
             .plain => |*s| s.readNb(out),
             .tls => |*s| s.readNb(out) catch |err| switch (err) {
                 error.OutOfMemory => IoError.OutOfMemory,
-                else => IoError.TlsError,
+                error.TlsError => IoError.TlsError,
             },
         };
     }
@@ -119,13 +120,13 @@ pub const Stream = union(enum) {
             .plain => |*s| s.writeNb(data),
             .tls => |*s| s.writeNb(data) catch |err| switch (err) {
                 error.OutOfMemory => IoError.OutOfMemory,
-                else => IoError.TlsError,
+                error.TlsError => IoError.TlsError,
             },
         };
     }
 
     /// Route a completion into the owning sub-stream.
-    pub fn absorbCompletion(self: *Stream, ov: ?*windows.OVERLAPPED, bytes: usize, err: ?usize) CompletionKind {
+    pub fn absorbCompletion(self: *Stream, ov: ?*evport.windows.OVERLAPPED, bytes: usize, err: ?usize) CompletionKind {
         return switch (self.*) {
             .plain => |*s| s.absorbCompletion(ov, bytes, err),
             .tls => |*s| s.plain.absorbCompletion(ov, bytes, err),

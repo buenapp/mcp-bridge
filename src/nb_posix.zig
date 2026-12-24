@@ -6,6 +6,7 @@
 // freeing OpenSSL state). The event core calls deinit at the reap point.
 
 const std = @import("std");
+const born = @import("born");
 const posix = @import("posix.zig");
 const tls_openssl = @import("tls_openssl.zig");
 const platform = @import("platform.zig");
@@ -35,15 +36,13 @@ pub const Stream = union(enum) {
         };
     }
 
-    /// Start a non-blocking TCP connect (all conns begin as .plain),
-    /// constructed in place at `dest` (in-place matches the IOCP backend —
-    /// overlapped ops register struct addresses). evp/key are the Windows
-    /// association params — unused here.
-    pub fn startConnectInto(self: *Stream, alloc: std.mem.Allocator, host: []const u8, port: u16, evp: anytype, key: ?*anyopaque) PlainNb.Error!void {
-        _ = evp;
-        _ = key;
-        ulog.vprint("mcp-bridge: [tls] resolving {s}:{d}\n", .{ host, port });
-        self.* = .{ .plain = try PlainNb.startConnect(alloc, host, port) };
+    /// Start a non-blocking TCP connect to one resolved address (all conns
+    /// begin as .plain), constructed in place like the IOCP backend, whose
+    /// overlapped ops register struct addresses. Overwrites `self`; on
+    /// failure it holds no socket.
+    pub fn startConnectAddrInto(self: *Stream, addr: born.socket.Address, evp: *born.EvPort, key: ?*anyopaque) PlainNb.Error!void {
+        self.* = .{ .plain = .{} };
+        return self.plain.startConnectAddrInto(addr, evp, key);
     }
 
     /// Confirm the connect after the first write event (SO_ERROR).
@@ -94,11 +93,9 @@ pub const Stream = union(enum) {
         return switch (self.*) {
             .plain => |*s| s.readNb(out) catch |err| switch (err) {
                 error.SocketError => IoError.SocketError,
-                else => unreachable,
             },
             .tls => |*s| s.readNb(out) catch |err| switch (err) {
                 error.TlsError => IoError.TlsError,
-                else => unreachable,
             },
         };
     }
@@ -107,11 +104,9 @@ pub const Stream = union(enum) {
         return switch (self.*) {
             .plain => |*s| s.writeNb(data) catch |err| switch (err) {
                 error.SocketError => IoError.SocketError,
-                else => unreachable,
             },
             .tls => |*s| s.writeNb(data) catch |err| switch (err) {
                 error.TlsError => IoError.TlsError,
-                else => unreachable,
             },
         };
     }
