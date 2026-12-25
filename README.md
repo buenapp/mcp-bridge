@@ -189,8 +189,15 @@ mcp-bridge stdio+ssh://admin@host:2222/opt/bin/vnc-mcp-server --verbose
 - `stdio+ssh://` — spawns `ssh -T -o BatchMode=yes -o ConnectTimeout=10`
   (POSIX and Windows; OpenSSH ships with Windows 10+). Auth comes from
   your own `~/.ssh` config/keys/agent. The remote path must be absolute;
-  everything is shell-quoted, and ssh's own stderr (auth failures etc.)
-  is surfaced on the bridge's stderr.
+  everything is shell-quoted.
+- **SSH stderr and `--silent`.** Without `--silent`, the ssh child's
+  stderr (ssh's own diagnostics and the remote server's stderr) is relayed
+  live to the bridge's stderr. With `--silent`, it is captured instead of
+  relayed; when ssh exits on its own with a non-zero status or a signal,
+  the captured text is written to stderr (last 64 KiB; a notice says when
+  earlier output was dropped). Exit status 0, or ssh stopped by the bridge
+  during a normal shutdown, writes nothing. With `--debug`, ssh's stderr
+  is also appended to the debug log whether or not `--silent` is set.
 - `--ignore-tool` still filters `tools/list` both ways. HTTP-only flags
   (`--header`, `--oauth*`, `--transport`, ...) are rejected in this mode —
   there is no HTTP leg for them to act on.
@@ -346,7 +353,8 @@ then open the URL manually.
                             (repeatable; glob with '*', case-insensitive)
 --enable-proxy              honor http_proxy/https_proxy/no_proxy env vars
 --verbose                   diagnostics on stderr
---silent                    suppress all stderr output (IDE-quiet)
+--silent                    suppress stderr; abnormal ssh exits still flush the
+                            captured stderr tail (last 64 KiB)
 --debug                     append full diagnostics to <tokens-dir>/<hash>_debug.log
 ```
 

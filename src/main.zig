@@ -89,6 +89,74 @@ pub const Out = struct {
     }
 };
 
+const SpawnedSsh = struct {
+    child: evport.process.Child,
+    wr_fd: i32,
+    rd_fd: i32,
+    err_fd: i32,
+};
+
+fn closePipePair(p: [2]std.posix.fd_t) void {
+    std.posix.close(p[0]);
+    std.posix.close(p[1]);
+}
+
+/// Resolve argv[0] through PATH for born.process.spawn (which calls execve).
+fn resolveExecutable(alloc: std.mem.Allocator, program: []const u8, env: *const std.process.EnvMap) ![:0]const u8 {
+    if (std.mem.indexOfScalar(u8, program, '/') != null) return try alloc.dupeZ(u8, program);
+    const path_env = env.get("PATH") orelse "/usr/local/bin:/usr/bin:/bin";
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |dir| {
+        const base = if (dir.len == 0) "." else dir;
+        const candidate = try std.fs.path.join(alloc, &.{ base, program });
+        const candidate_z = try alloc.dupeZ(u8, candidate);
+        std.posix.accessZ(candidate_z.ptr, std.posix.X_OK) catch continue;
+        return candidate_z;
+    }
+    return error.FileNotFound;
+}
+
+fn spawnSshProcess(alloc: std.mem.Allocator, argv: []const []const u8) !SpawnedSsh {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const argv_z = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
+    for (argv, 0..) |arg, idx| argv_z[idx] = (try arena.dupeZ(u8, arg)).ptr;
+    var env_map = try std.process.getEnvMap(arena);
+    const envp_slice = try std.process.createEnvironFromMap(arena, &env_map, .{});
+    const envp: [*:null]const ?[*:0]const u8 = @ptrCast(envp_slice.ptr);
+    const path_z = try resolveExecutable(arena, argv[0], &env_map);
+
+    const in_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    errdefer closePipePair(in_pipe);
+    const out_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    errdefer closePipePair(out_pipe);
+    const err_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    errdefer closePipePair(err_pipe);
+
+    const child = try evport.process.spawn(
+        @ptrCast(argv_z.ptr),
+        envp,
+        .{
+            .path = path_z.ptr,
+            .stdin = .{ .handle = in_pipe[0] },
+            .stdout = .{ .handle = out_pipe[1] },
+            .stderr = .{ .handle = err_pipe[1] },
+        },
+    );
+    // The child holds its duplicated ends from here on.
+    std.posix.close(in_pipe[0]);
+    std.posix.close(out_pipe[1]);
+    std.posix.close(err_pipe[1]);
+    return .{
+        .child = child,
+        .wr_fd = in_pipe[1],
+        .rd_fd = out_pipe[0],
+        .err_fd = err_pipe[0],
+    };
+}
+
 pub const OAuthCfg = struct {
     client_id: ?[]const u8 = null,
     client_secret: ?[]const u8 = null,
@@ -148,7 +216,8 @@ fn usage() noreturn {
         \\                          (repeatable; glob with '*', case-insensitive)
         \\  --transport T           http-first (default) | http-only | sse-first | sse-only
         \\  --verbose               diagnostics on stderr
-        \\  --silent                suppress all stderr output (IDE-quiet)
+        \\  --silent                suppress stderr; an abnormal ssh exit still flushes
+        \\                          its captured stderr tail (last 64 KiB)
         \\  --debug                 append full diagnostics to <tokens-dir>/<hash>_debug.log
         \\  --auth-timeout SECS     OAuth browser-flow callback timeout (default 180)
         \\  --enable-proxy          honor http_proxy/https_proxy/no_proxy env vars
@@ -172,9 +241,10 @@ fn usage() noreturn {
         \\  stdio+tcp://HOST:PORT   forward to a raw-socket stdio server
         \\                          (e.g. socat tcp-listen:PORT,fork exec:<server>; POSIX only)
         \\  stdio+ssh://[USER@]HOST[:PORT]/abs/path [remote args...]
-        \\                          spawn <path> on HOST via the system ssh client
-        \\                          (stderr of ssh goes to our stderr); remote args are
-        \\                          appended to the remote command line
+        \\                          spawn <path> on HOST via the system ssh client;
+        \\                          ssh stderr is live on our stderr, or captured
+        \\                          and shown only on abnormal exit with --silent;
+        \\                          remote args are appended to the remote command
         \\  forward mode accepts only --ignore-tool / --verbose / --silent / --debug
         \\                          and the --ssh-* options below
         \\  --ssh-client C          openssh (default) | plink. plink is PuTTY's client:
@@ -196,6 +266,13 @@ var stdin_sentinel: u8 = 0;
 var stdout_sentinel: u8 = 0;
 /// stdio+tcp / stdio+ssh forward target event tag (issue #15).
 var remote_sentinel: u8 = 0;
+/// ssh child stderr pipe readable (POSIX) / relay wake (Windows).
+var fwd_stderr_sentinel: u8 = 0;
+/// ssh child process exit watch (POSIX) / wait-thread wake (Windows).
+var fwd_child_sentinel: u8 = 0;
+
+/// ssh stderr kept for the --silent abnormal-exit flush.
+const ssh_stderr_capture_max = 64 * 1024;
 
 /// Owns the event port, all upstream connections, the session id, the
 /// pending-id registry, the stdio sources/sinks, and OAuth state.
@@ -308,6 +385,7 @@ pub const Bridge = struct {
             if (!platform.is_windows) {
                 f.write_q.deinit(self.alloc);
                 f.carry.deinit(self.alloc);
+                f.stderr_buf.deinit(self.alloc);
             }
         }
         if (self.session_id) |sid| self.alloc.free(sid);
@@ -353,6 +431,27 @@ pub const Bridge = struct {
         handle: ?@import("win.zig").HANDLE = null,
     };
 
+    pub const StderrRelay = struct {
+        mutex: std.Thread.Mutex = .{},
+        buf: std.ArrayList(u8) = .empty,
+        eof: bool = false,
+        thread: ?std.Thread = null,
+    };
+
+    pub const ChildWaitRelay = struct {
+        mutex: std.Thread.Mutex = .{},
+        done: bool = false,
+        err: ?anyerror = null,
+        term: ?std.process.Child.Term = null,
+        thread: ?std.Thread = null,
+    };
+
+    pub const ChildExit = union(enum) {
+        exited: u8,
+        signal: u8,
+        unknown: u32,
+    };
+
     /// Everything about a stdio+tcp / stdio+ssh upstream. Owns the remote
     /// endpoint's fds/handles, its write queue, and the ssh child. The data
     /// plane is plain lines: IDE stdin → remote, remote → stdout.
@@ -361,11 +460,22 @@ pub const Bridge = struct {
         // POSIX: same fd for both directions on tcp; child pipe pair on ssh.
         rd_fd: i32 = -1,
         wr_fd: i32 = -1,
+        /// POSIX ssh: stderr pipe read end.
+        err_fd: i32 = -1,
         connected: bool = false, // tcp: pending EINPROGRESS confirm
         addrs: AddressCursor = .{}, // tcp: addresses not tried yet
         write_q: std.ArrayList(u8) = .empty,
         carry: std.ArrayList(u8) = .empty, // remote→client line assembly
-        child: ?*std.process.Child = null, // ssh (both OSes)
+        child: ?*std.process.Child = null, // Windows ssh
+        /// POSIX ssh child process descriptor (born process watch).
+        proc: ?evport.process.Child = null,
+        /// Last 64 KiB of ssh stderr when --silent captures it.
+        stderr_buf: std.ArrayList(u8) = .empty,
+        stderr_dropped: usize = 0,
+        stderr_done: bool = true,
+        child_exit: ?ChildExit = null,
+        child_killed: bool = false,
+        ssh_finished: bool = false,
         remote_eof: bool = false,
         /// stdin EOF seen: close the write half toward the remote as soon
         /// as `write_q` drains, so the remote server sees its own stdin
@@ -381,6 +491,8 @@ pub const Bridge = struct {
         // the same pattern as the IDE stdio relays.
         relay_in: StdinRelay = .{}, // child stdout → loop mailbox
         relay_out: StdoutRelay = .{}, // loop → child stdin queue
+        relay_err: StderrRelay = .{}, // child stderr → loop mailbox
+        wait_relay: ChildWaitRelay = .{}, // child wait → loop wake
         /// Windows: write end of the OVERLAPPED pipe serving as the ssh
         /// child's stdin. Owned here because std.process.Child cannot be
         /// handed a pre-made handle, and its own synchronous stdin pipe is
@@ -391,6 +503,8 @@ pub const Bridge = struct {
         /// with a real OVERLAPPED; a blocking ReadFile with a null OVERLAPPED
         /// on such a handle is undefined (issue #23).
         win_stdout_rd: ?@import("win.zig").HANDLE = null,
+        /// Windows: read end of the child's stderr pipe (also OVERLAPPED).
+        win_stderr_rd: ?@import("win.zig").HANDLE = null,
     };
 
     /// Production: wire up stdin + stdout for the loop.
@@ -655,71 +769,88 @@ pub const Bridge = struct {
     }
 
     fn fwdStartSsh(self: *Bridge, s: *const stdiofwd.Ssh) !void {
+        if (platform.is_windows) return self.fwdStartSshWindows(s);
+        return self.fwdStartSshPosix(s);
+    }
+
+    fn fwdStartSshPosix(self: *Bridge, s: *const stdiofwd.Ssh) !void {
+        const f = &self.fwd.?;
+        const argv = try s.sshArgv(self.alloc);
+        ulog.vprint("mcp-bridge: forward ssh spawn: {s} ... {s}\n", .{ argv[0], argv[argv.len - 1] });
+        const sp = try spawnSshProcess(self.alloc, argv);
+        f.proc = sp.child;
+        f.wr_fd = sp.wr_fd;
+        f.rd_fd = sp.rd_fd;
+        f.err_fd = sp.err_fd;
+        f.connected = true;
+        f.stderr_done = false;
+        errdefer self.fwdTeardown(f);
+        setNonBlocking(f.rd_fd);
+        setNonBlocking(f.wr_fd);
+        setNonBlocking(f.err_fd);
+        try self.evp.watchProcess(f.proc.?.handle, @as(?*anyopaque, &fwd_child_sentinel));
+        self.evp.monitorRead(f.rd_fd, @as(?*anyopaque, &remote_sentinel));
+        self.evp.monitorRead(f.err_fd, @as(?*anyopaque, &fwd_stderr_sentinel));
+    }
+
+    fn fwdStartSshWindows(self: *Bridge, s: *const stdiofwd.Ssh) !void {
         const f = &self.fwd.?;
         const argv = try s.sshArgv(self.alloc);
         ulog.vprint("mcp-bridge: forward ssh spawn: {s} ... {s}\n", .{ argv[0], argv[argv.len - 1] });
         const child = try self.alloc.create(std.process.Child);
         child.* = std.process.Child.init(argv, self.alloc);
         child.stdout_behavior = .Pipe;
-        child.stderr_behavior = .Inherit; // ssh's diagnostics reach the IDE log
-        var env: ?std.process.EnvMap = null; // Windows; read by spawn()
+        child.stderr_behavior = .Pipe;
+        var env: ?std.process.EnvMap = null; // read by spawn()
         defer if (env) |*e| e.deinit();
-        if (platform.is_windows) {
-            // An fd-state variable inherited from an sshd session describes
-            // handles other than the ones we pass (stdiofwd.win32_openssh_fd_state).
-            env = try std.process.getEnvMap(self.alloc);
-            if (stdiofwd.scrubSshEnv(&env.?))
-                ulog.vprint("mcp-bridge: forward: dropped inherited {s} from the ssh environment\n", .{stdiofwd.win32_openssh_fd_state});
-            child.env_map = &env.?;
+        // An fd-state variable inherited from an sshd session describes
+        // handles other than the ones we pass (stdiofwd.win32_openssh_fd_state).
+        env = try std.process.getEnvMap(self.alloc);
+        if (stdiofwd.scrubSshEnv(&env.?))
+            ulog.vprint("mcp-bridge: forward: dropped inherited {s} from the ssh environment\n", .{stdiofwd.win32_openssh_fd_state});
+        child.env_map = &env.?;
 
-            // Child cannot be handed a stdin handle, and its own synchronous
-            // stdin pipe is one Win32-OpenSSH never reads. `.Inherit` makes
-            // Child pass STD_INPUT_HANDLE, so swap our overlapped pipe in
-            // across the spawn and restore it. Safe: attachStdio() already
-            // captured the real handle by value. stdout stays Child's .Pipe.
-            const w = std.os.windows;
-            const win_mod = @import("win.zig");
-            const in_pipe = try winMakeStdinPipe();
-            const saved_in = win_mod.GetStdHandle(w.STD_INPUT_HANDLE);
-            child.stdin_behavior = .Inherit;
-            _ = win_mod.SetStdHandle(w.STD_INPUT_HANDLE, in_pipe.rd);
-            const restore = struct {
-                fn call(m: anytype, ww: anytype, si: ?std.os.windows.HANDLE) void {
-                    if (si) |h| _ = m.SetStdHandle(ww.STD_INPUT_HANDLE, h);
-                }
-            }.call;
-            child.spawn() catch |err| {
-                restore(win_mod, w, saved_in);
-                w.CloseHandle(in_pipe.rd);
-                w.CloseHandle(in_pipe.wr);
-                return err;
-            };
+        // Child cannot be handed a stdin handle, and its own synchronous
+        // stdin pipe is one Win32-OpenSSH never reads. `.Inherit` makes
+        // Child pass STD_INPUT_HANDLE, so swap our overlapped pipe in
+        // across the spawn and restore it. Safe: attachStdio() already
+        // captured the real handle by value. stdout/stderr stay Child's .Pipe.
+        const w = std.os.windows;
+        const win_mod = @import("win.zig");
+        const in_pipe = try winMakeStdinPipe();
+        const saved_in = win_mod.GetStdHandle(w.STD_INPUT_HANDLE);
+        child.stdin_behavior = .Inherit;
+        _ = win_mod.SetStdHandle(w.STD_INPUT_HANDLE, in_pipe.rd);
+        const restore = struct {
+            fn call(m: anytype, ww: anytype, si: ?std.os.windows.HANDLE) void {
+                if (si) |h| _ = m.SetStdHandle(ww.STD_INPUT_HANDLE, h);
+            }
+        }.call;
+        child.spawn() catch |err| {
             restore(win_mod, w, saved_in);
-            // The child holds its own inherited copy now.
             w.CloseHandle(in_pipe.rd);
-            f.win_stdin_wr = in_pipe.wr;
-            f.win_stdout_rd = child.stdout.?.handle;
-        } else {
-            child.stdin_behavior = .Pipe;
-            try child.spawn();
-        }
+            w.CloseHandle(in_pipe.wr);
+            return err;
+        };
+        restore(win_mod, w, saved_in);
+        // The child holds its own inherited copy now.
+        w.CloseHandle(in_pipe.rd);
+        f.win_stdin_wr = in_pipe.wr;
+        f.win_stdout_rd = child.stdout.?.handle;
+        f.win_stderr_rd = child.stderr.?.handle;
+        // The handles are owned by the relays and teardown; wait must not
+        // close them a second time.
+        child.stdout = null;
+        child.stderr = null;
         f.child = child;
-        if (platform.is_windows) {
-            // Relay threads carry the child's pipes into the loop's IOCP.
-            f.relay_in.thread = std.Thread.spawn(.{}, fwdReaderMain, .{self}) catch return error.SpawnFailed;
-            const win = @import("win.zig");
-            f.relay_out.event = win.CreateEventExW(null, null, 0, 0x1F0003) orelse return error.SpawnFailed;
-            f.relay_out.thread = std.Thread.spawn(.{}, fwdWriterMain, .{self}) catch return error.SpawnFailed;
-        } else {
-            const rfd = child.stdout.?.handle;
-            const wfd = child.stdin.?.handle;
-            setNonBlocking(rfd);
-            setNonBlocking(wfd);
-            f.rd_fd = rfd;
-            f.wr_fd = wfd;
-            f.connected = true;
-            self.evp.monitorRead(rfd, @as(?*anyopaque, &remote_sentinel));
-        }
+        f.stderr_done = false;
+
+        // Relay threads carry the child's pipes into the loop's IOCP.
+        f.relay_in.thread = std.Thread.spawn(.{}, fwdReaderMain, .{self}) catch return error.SpawnFailed;
+        f.relay_err.thread = std.Thread.spawn(.{}, fwdStderrReaderMain, .{self}) catch return error.SpawnFailed;
+        f.relay_out.event = win_mod.CreateEventExW(null, null, 0, 0x1F0003) orelse return error.SpawnFailed;
+        f.relay_out.thread = std.Thread.spawn(.{}, fwdWriterMain, .{self}) catch return error.SpawnFailed;
+        f.wait_relay.thread = std.Thread.spawn(.{}, fwdChildWaitMain, .{self}) catch return error.SpawnFailed;
     }
 
     /// Event-port wake for the remote endpoint (POSIX read/write events;
@@ -815,6 +946,51 @@ pub const Bridge = struct {
         if (f.wr_shutdown_pending) self.fwdShutdownWrite();
     }
 
+    /// Close the read side toward the remote exactly once.
+    fn fwdCloseReadSide(self: *Bridge, f: *FwdState) void {
+        if (platform.is_windows) {
+            if (f.win_stdout_rd) |rh| {
+                _ = @import("win.zig").CloseHandle(rh);
+                f.win_stdout_rd = null;
+            }
+            return;
+        }
+        if (f.rd_fd >= 0) {
+            self.evp.unmonitorRead(f.rd_fd);
+            if (f.rd_fd == f.wr_fd) self.evp.cancelWrite(f.rd_fd);
+            self.evp.purgeFd(f.rd_fd);
+            std.posix.close(f.rd_fd);
+            if (f.rd_fd == f.wr_fd) f.wr_fd = -1; // tcp: one fd, one close
+            f.rd_fd = -1;
+        }
+    }
+
+    /// Close the write half immediately, dropping anything still queued.
+    fn fwdCloseWriteNow(self: *Bridge, f: *FwdState) void {
+        if (f.wr_eof) return;
+        if (platform.is_windows) {
+            const r = &f.relay_out;
+            r.mutex.lock();
+            r.quit = true;
+            r.mutex.unlock();
+            if (r.event) |e| _ = @import("win.zig").SetEvent(e);
+            f.wr_eof = true;
+            return;
+        }
+        f.write_q.clearRetainingCapacity();
+        if (f.wr_fd >= 0) {
+            if (f.rd_fd == f.wr_fd) {
+                std.posix.shutdown(f.wr_fd, .send) catch {};
+            } else {
+                self.evp.cancelWrite(f.wr_fd);
+                self.evp.purgeFd(f.wr_fd);
+                std.posix.close(f.wr_fd);
+                f.wr_fd = -1;
+            }
+        }
+        f.wr_eof = true;
+    }
+
     /// Half-close toward the remote after stdin EOF: the remote server
     /// gets its own stdin EOF (and so exits and flushes), while our read
     /// half stays armed so its final replies still reach the IDE. Deferred
@@ -845,8 +1021,6 @@ pub const Bridge = struct {
             self.evp.cancelWrite(f.wr_fd);
             self.evp.purgeFd(f.wr_fd);
             std.posix.close(f.wr_fd);
-            // Disowned so fwdTeardown/Child.kill never double-close it.
-            if (f.child) |c| c.stdin = null;
             f.wr_fd = -1;
         }
         f.wr_eof = true;
@@ -858,10 +1032,18 @@ pub const Bridge = struct {
     fn fwdReadRemote(self: *Bridge) void {
         if (platform.is_windows) unreachable;
         const f = &self.fwd.?;
+        if (f.remote_eof or f.rd_fd < 0) return;
         var tmp: [16384]u8 = undefined;
         while (true) {
             const n = std.posix.read(f.rd_fd, &tmp) catch |err| switch (err) {
-                error.WouldBlock => break,
+                error.WouldBlock => {
+                    // The ssh child is gone; do not wait on a grandchild
+                    // that still holds the stdout pipe open.
+                    if (f.child_exit != null and std.meta.activeTag(f.target) == .ssh) {
+                        self.fwdRemoteClosed(null);
+                    }
+                    return;
+                },
                 else => {
                     self.fwdRemoteClosed("remote read failed");
                     return;
@@ -916,61 +1098,269 @@ pub const Bridge = struct {
             else
                 ulog.print("mcp-bridge: remote endpoint closed\n", .{});
         }
+        if (std.meta.activeTag(f.target) == .ssh) {
+            self.fwdCloseReadSide(f);
+            f.wr_shutdown_pending = true;
+            self.fwdCloseWriteNow(f);
+            self.beginShutdown();
+            self.fwdSshMaybeFinish(f);
+            return;
+        }
         self.fwdTeardown(f);
         self.beginShutdown();
     }
 
     /// Close the remote fds/handles; never stage anything for them again.
-    /// The ssh child (if any) is killed and reaped.
     fn fwdTeardown(self: *Bridge, f: *FwdState) void {
         if (platform.is_windows) {
-            // Reader thread dies with the process; tell the writer to quit
+            // Reader threads die on handle close; tell the writer to quit
             // after draining (it closes the child's stdin handle itself).
             f.relay_out.mutex.lock();
             f.relay_out.quit = true;
             f.relay_out.mutex.unlock();
             if (f.relay_out.event) |e| _ = @import("win.zig").SetEvent(e);
-            // The writer closes it on a clean drain; if it never ran (spawn
-            // failure, immediate teardown) the handle would otherwise leak
-            // and the child would never see stdin EOF.
             if (f.relay_out.thread == null) {
                 if (f.win_stdin_wr) |wh| {
                     _ = @import("win.zig").CloseHandle(wh);
                     f.win_stdin_wr = null;
                 }
             }
-            // Closing our read end makes the reader's pending overlapped
-            // read complete, so the thread cannot outlive the bridge.
             if (f.win_stdout_rd) |rh| {
                 _ = @import("win.zig").CloseHandle(rh);
                 f.win_stdout_rd = null;
             }
-        } else {
-            if (f.rd_fd >= 0) {
-                self.evp.unmonitorRead(f.rd_fd);
-                if (f.rd_fd == f.wr_fd) self.evp.cancelWrite(f.rd_fd);
-                self.evp.purgeFd(f.rd_fd);
-                std.posix.close(f.rd_fd);
-                if (f.rd_fd == f.wr_fd) f.wr_fd = -1; // tcp: one fd, one close
-                f.rd_fd = -1;
+            if (f.win_stderr_rd) |rh| {
+                _ = @import("win.zig").CloseHandle(rh);
+                f.win_stderr_rd = null;
             }
+            if (f.wait_relay.thread) |th| {
+                const w = &f.wait_relay;
+                w.mutex.lock();
+                const done = w.done;
+                w.mutex.unlock();
+                if (!done) {
+                    if (f.child) |c| {
+                        f.child_killed = true;
+                        std.os.windows.TerminateProcess(c.id, 1) catch {};
+                    }
+                }
+                th.join();
+                f.wait_relay.thread = null;
+            }
+        } else {
+            self.fwdCloseReadSide(f);
             if (f.wr_fd >= 0) {
                 self.evp.cancelWrite(f.wr_fd);
                 self.evp.purgeFd(f.wr_fd);
                 std.posix.close(f.wr_fd);
                 f.wr_fd = -1;
             }
+            if (f.err_fd >= 0) {
+                self.evp.unmonitorRead(f.err_fd);
+                self.evp.purgeFd(f.err_fd);
+                std.posix.close(f.err_fd);
+                f.err_fd = -1;
+            }
+        }
+        if (!platform.is_windows) {
+            if (f.proc) |*p| {
+                if (f.child_exit == null) {
+                    p.kill(@intCast(std.posix.SIG.KILL)) catch {};
+                    f.child_killed = true;
+                }
+                self.evp.purgeFd(p.handle);
+                p.close();
+                f.proc = null;
+            }
         }
         if (f.child) |c| {
-            // We closed (or the writer relay closed) the pipe ends already;
-            // disown them so Child.kill()'s cleanupStreams doesn't double-
-            // close (BADF panic). kill() terminates and collects the Term.
-            c.stdin = null;
-            c.stdout = null;
-            _ = c.kill() catch {};
+            if (f.child_exit == null) {
+                f.child_killed = true;
+                c.stdin = null;
+                c.stdout = null;
+                c.stderr = null;
+                _ = c.kill() catch {};
+            }
             self.alloc.destroy(c);
             f.child = null;
         }
+    }
+
+    /// Record ssh stderr: relay live, capture last 64 KiB for --silent, and
+    /// copy every chunk to the --debug log.
+    fn fwdHandleStderrChunk(self: *Bridge, f: *FwdState, bytes: []const u8) void {
+        if (bytes.len == 0) return;
+        if (self.cfg.silent) {
+            f.stderr_buf.appendSlice(self.alloc, bytes) catch return;
+            if (f.stderr_buf.items.len > ssh_stderr_capture_max) {
+                const drop = f.stderr_buf.items.len - ssh_stderr_capture_max;
+                std.mem.copyForwards(
+                    u8,
+                    f.stderr_buf.items[0..ssh_stderr_capture_max],
+                    f.stderr_buf.items[drop..],
+                );
+                f.stderr_buf.items.len = ssh_stderr_capture_max;
+                f.stderr_dropped += drop;
+            }
+        } else {
+            ulog.stderrRaw(bytes);
+        }
+        if (self.cfg.debug) ulog.debugRaw(bytes);
+    }
+
+    fn fwdFlushSshStderr(f: *FwdState) void {
+        if (f.stderr_dropped > 0) {
+            var note: [192]u8 = undefined;
+            const msg = std.fmt.bufPrint(
+                &note,
+                "mcp-bridge: ssh stderr: {d} earlier bytes dropped (showing last {d})\n",
+                .{ f.stderr_dropped, ssh_stderr_capture_max },
+            ) catch "mcp-bridge: ssh stderr: earlier output was dropped\n";
+            ulog.stderrRaw(msg);
+        }
+        if (f.stderr_buf.items.len > 0) ulog.stderrRaw(f.stderr_buf.items);
+    }
+
+    fn fwdStderrDone(self: *Bridge, f: *FwdState) void {
+        if (f.stderr_done) return;
+        f.stderr_done = true;
+        if (platform.is_windows) {
+            if (f.win_stderr_rd) |rh| {
+                _ = @import("win.zig").CloseHandle(rh);
+                f.win_stderr_rd = null;
+            }
+        } else if (f.err_fd >= 0) {
+            self.evp.unmonitorRead(f.err_fd);
+            self.evp.purgeFd(f.err_fd);
+            std.posix.close(f.err_fd);
+            f.err_fd = -1;
+        }
+        self.fwdSshMaybeFinish(f);
+    }
+
+    /// POSIX: drain ssh stderr. After the child exits, stop at EAGAIN
+    /// instead of waiting for EOF a grandchild may never deliver.
+    fn fwdReadStderrPosix(self: *Bridge, final_drain: bool) void {
+        if (platform.is_windows) unreachable;
+        const f = &self.fwd.?;
+        if (f.stderr_done or f.err_fd < 0) return;
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            const n = std.posix.read(f.err_fd, &tmp) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => {
+                    self.fwdStderrDone(f);
+                    return;
+                },
+            };
+            if (n == 0) {
+                self.fwdStderrDone(f);
+                return;
+            }
+            self.fwdHandleStderrChunk(f, tmp[0..n]);
+        }
+        if (final_drain or f.child_exit != null) self.fwdStderrDone(f);
+    }
+
+    fn fwdDrainStderrWin(self: *Bridge, f: *FwdState) bool {
+        const r = &f.relay_err;
+        r.mutex.lock();
+        const eof = r.eof;
+        var chunk: std.ArrayList(u8) = .empty;
+        if (r.buf.items.len > 0) {
+            chunk = r.buf;
+            r.buf = .empty;
+        }
+        r.mutex.unlock();
+        if (chunk.items.len > 0) {
+            self.fwdHandleStderrChunk(f, chunk.items);
+            chunk.deinit(self.alloc);
+        }
+        return eof;
+    }
+
+    fn onFwdStderrEvent(self: *Bridge, ev: evport.Event) void {
+        _ = ev;
+        const f = &self.fwd.?;
+        if (f.stderr_done) return;
+        if (platform.is_windows) {
+            if (self.fwdDrainStderrWin(f)) self.fwdStderrDone(f);
+            return;
+        }
+        self.fwdReadStderrPosix(false);
+    }
+
+    fn onFwdChildExit(self: *Bridge, ev: evport.Event) void {
+        if (platform.is_windows) {
+            self.fwdChildExitWin();
+            return;
+        }
+        const f = &self.fwd.?;
+        if (f.child_exit != null) return;
+        if (ev.err or ev.exit == null) {
+            f.child_exit = .{ .unknown = 0 };
+            ulog.vprint("mcp-bridge: forward ssh exit status unavailable (err_no={d})\n", .{ev.err_no});
+        } else {
+            f.child_exit = switch (ev.exit.?) {
+                .code => |code| .{ .exited = code },
+                .signal => |sig| .{ .signal = sig },
+            };
+        }
+        if (f.proc) |*p| {
+            self.evp.purgeFd(p.handle);
+            p.close();
+            f.proc = null;
+        }
+        self.fwdReadRemote();
+        self.fwdReadStderrPosix(true);
+        self.fwdSshMaybeFinish(f);
+    }
+
+    fn fwdChildExitWin(self: *Bridge) void {
+        const f = &self.fwd.?;
+        const w = &f.wait_relay;
+        w.mutex.lock();
+        const done = w.done;
+        const term = w.term;
+        const err = w.err;
+        w.mutex.unlock();
+        if (!done or f.child_exit != null) return;
+        if (w.thread) |th| {
+            th.join();
+            w.thread = null;
+        }
+        if (err != null or term == null) {
+            f.child_exit = .{ .unknown = 0 };
+        } else {
+            f.child_exit = switch (term.?) {
+                .Exited => |code| .{ .exited = code },
+                .Signal => |sig| .{ .signal = @intCast(@min(sig, 255)) },
+                .Stopped => |sig| .{ .unknown = sig },
+                .Unknown => |code| .{ .unknown = code },
+            };
+        }
+        _ = self.fwdDrainStderrWin(f);
+        self.fwdStderrDone(f);
+        self.fwdSshMaybeFinish(f);
+    }
+
+    /// Decide and finish once ssh stdout, stderr and exit status are known.
+    fn fwdSshMaybeFinish(self: *Bridge, f: *FwdState) void {
+        if (f.ssh_finished) return;
+        if (std.meta.activeTag(f.target) != .ssh) return;
+        if (!f.remote_eof or f.child_exit == null or !f.stderr_done) return;
+        if (self.cfg.silent and !f.child_killed) {
+            const failed = switch (f.child_exit.?) {
+                .exited => |code| code != 0,
+                .signal => true,
+                .unknown => true,
+            };
+            if (failed) fwdFlushSshStderr(f);
+        }
+        f.stderr_buf.clearRetainingCapacity();
+        f.ssh_finished = true;
+        self.fwdTeardown(f);
+        self.beginShutdown();
     }
 
     /// Windows: child stdout reader relay — overlapped ReadFile → mailbox +
@@ -1010,6 +1400,54 @@ pub const Bridge = struct {
             f.relay_in.mutex.unlock();
             self.evp.post(@as(*anyopaque, @constCast(&remote_sentinel)), null, n);
         }
+    }
+
+    /// Windows: child stderr reader relay — overlapped ReadFile → mailbox +
+    /// completion post into the loop's IOCP.
+    fn fwdStderrReaderMain(self: *Bridge) void {
+        const win = @import("win.zig");
+        const f = &self.fwd.?;
+        const h: win.HANDLE = f.win_stderr_rd orelse return;
+        const ev = win.CreateEventExW(null, null, win.CREATE_EVENT_MANUAL_RESET, 0x1F0003) orelse return;
+        defer _ = win.CloseHandle(ev);
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            var n: u32 = 0;
+            var ov = std.mem.zeroes(std.os.windows.OVERLAPPED);
+            ov.hEvent = ev;
+            var ok = win.ReadFile(h, &tmp, tmp.len, &n, &ov);
+            if (ok == 0 and win.GetLastError() == win.ERROR_IO_PENDING)
+                ok = win.GetOverlappedResult(h, &ov, &n, 1);
+            f.relay_err.mutex.lock();
+            if (ok == 0 or n == 0) {
+                f.relay_err.eof = true;
+                f.relay_err.mutex.unlock();
+                self.evp.post(@as(*anyopaque, @constCast(&fwd_stderr_sentinel)), null, 0);
+                return;
+            }
+            f.relay_err.buf.appendSlice(self.alloc, tmp[0..n]) catch {};
+            f.relay_err.mutex.unlock();
+            self.evp.post(@as(*anyopaque, @constCast(&fwd_stderr_sentinel)), null, n);
+        }
+    }
+
+    /// Windows: child wait relay — blocks in Child.wait() off the loop and
+    /// posts one completion with the real exit term.
+    fn fwdChildWaitMain(self: *Bridge) void {
+        const f = &self.fwd.?;
+        const c = f.child orelse return;
+        var err: ?anyerror = null;
+        const term = c.wait() catch |e| blk: {
+            err = e;
+            break :blk null;
+        };
+        const w = &f.wait_relay;
+        w.mutex.lock();
+        w.term = term;
+        w.err = err;
+        w.done = true;
+        w.mutex.unlock();
+        self.evp.post(@as(*anyopaque, @constCast(&fwd_child_sentinel)), null, 0);
     }
 
     /// Windows: child stdin writer relay — event-signaled queue drained by
@@ -1271,6 +1709,14 @@ pub const Bridge = struct {
                 self.onFwdEvent(ev);
                 continue;
             }
+            if (self.fwd != null and ev.udata == @as(?*anyopaque, &fwd_stderr_sentinel)) {
+                self.onFwdStderrEvent(ev);
+                continue;
+            }
+            if (self.fwd != null and ev.udata == @as(?*anyopaque, &fwd_child_sentinel)) {
+                self.onFwdChildExit(ev);
+                continue;
+            }
             if (ev.udata) |ud| {
                 const conn: *httpc.Conn = @ptrCast(@alignCast(ud));
                 if (!conn.closing) {
@@ -1300,6 +1746,7 @@ pub const Bridge = struct {
             const drained = self.stdoutDrained();
             ulog.vprint("DIAG isDone: remote_eof={} stdoutDrained={} outq={d}\n", .{ f.remote_eof, drained, self.stdoutQueueLen() });
             if (!f.remote_eof) return false;
+            if (std.meta.activeTag(f.target) == .ssh and !f.ssh_finished) return false;
             return drained;
         }
         if (self.conns.items.len != 0) return false;

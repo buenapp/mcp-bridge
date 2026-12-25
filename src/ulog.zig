@@ -53,6 +53,16 @@ fn emit(comptime class: Class, comptime fmt: []const u8, args: anytype) void {
     writeDebugFile(msg);
 }
 
+/// Raw bytes to stderr regardless of --silent (captured ssh stderr flush).
+pub fn stderrRaw(bytes: []const u8) void {
+    std.debug.print("{s}", .{bytes});
+}
+
+/// Append raw bytes to the --debug log when one is open.
+pub fn debugRaw(bytes: []const u8) void {
+    writeDebugFile(bytes);
+}
+
 fn writeDebugFile(msg: []const u8) void {
     const f = debug_file orelse return;
     mu.lock();
