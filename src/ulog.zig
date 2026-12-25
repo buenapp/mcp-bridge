@@ -28,10 +28,21 @@ pub const StderrSink = struct {
 };
 pub var stderr_sink: ?StderrSink = null;
 
+/// Latched once the ssh live queue deadline expires with output pending;
+/// later bridge messages still reach the debug log but not stderr.
+var stderr_suppressed: bool = false;
+
+/// Suppress stderr for the rest of the process and drop any Bridge sink.
+pub fn suppressStderr() void {
+    stderr_suppressed = true;
+    stderr_sink = null;
+}
+
 var debug_file: ?std.fs.File = null;
 var mu: std.Thread.Mutex = .{};
 
 fn stderrWrite(bytes: []const u8) void {
+    if (stderr_suppressed) return;
     if (stderr_sink) |sink| {
         sink.writeFn(sink.ctx, bytes);
         return;

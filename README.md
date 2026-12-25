@@ -202,9 +202,11 @@ mcp-bridge stdio+ssh://admin@host:2222/opt/bin/vnc-mcp-server --verbose
   the live queue is bounded at 1 MiB, drops its oldest bytes so the final
   text survives, and writes one notice that live output was dropped. The
   debug log still receives every byte, stdout is never blocked, and an
-  unread stderr pipe never stalls the loop. After ssh closes stdout, the
-  bridge waits at most 2 seconds for its exit, remaining stderr and live
-  queue drain, then kills and reaps it.
+  unread stderr pipe never stalls the loop. If the 2 second deadline expires
+  with live stderr still queued, later bridge diagnostics stay in the debug
+  log and are not written to stderr. After ssh closes stdout, the bridge
+  waits at most 2 seconds for its exit, remaining stderr and live queue
+  drain, then kills and reaps it.
 - `--ignore-tool` still filters `tools/list` both ways. HTTP-only flags
   (`--header`, `--oauth*`, `--transport`, ...) are rejected in this mode —
   there is no HTTP leg for them to act on.

@@ -425,6 +425,12 @@ pub const Bridge = struct {
     }
 
     pub fn deinit(self: *Bridge) void {
+        if (self.fwd) |*f| {
+            if (f.grace_expired and !self.fwdStderrLiveDrained(f)) {
+                ulog.suppressStderr();
+            }
+        }
+        self.fwdClearStderrSink();
         // Reap anything left (production exits with conns drained; tests
         // may leave streams open).
         for (self.conns.items) |conn| {
@@ -1253,6 +1259,9 @@ pub const Bridge = struct {
     /// Close the remote fds/handles; never stage anything for them again.
     fn fwdTeardown(self: *Bridge, f: *FwdState) void {
         self.fwdCancelDeadline(f);
+        if (f.grace_expired and !self.fwdStderrLiveDrained(f)) {
+            ulog.suppressStderr();
+        }
         self.fwdClearStderrSink();
         if (platform.is_windows) {
             // Reader threads die on handle close; tell the writers to quit

@@ -345,8 +345,9 @@ def check_ssh_stderr(binary):
             stderr="STALL-DEBUG-MARK",
             stdout=stall_out,
         )
+        unread_err = b""
         proc = subprocess.Popen(
-            bridge_cmd(binary, url, ["--debug"]),
+            bridge_cmd(binary, url, ["--debug", "--verbose"]),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -354,15 +355,18 @@ def check_ssh_stderr(binary):
         )
         try:
             ready, _, _ = select.select([proc.stdout], [], [], 5.0)
-            checks.true(bool(ready), "--debug stdout reply arrives while stderr is unread")
+            checks.true(bool(ready), "--debug --verbose stdout reply arrives while stderr is unread")
             line = proc.stdout.readline() if ready else b""
-            checks.equal(line, stall_out.encode() + b"\n", "--debug stalled stderr leaves stdout intact")
+            checks.equal(line, stall_out.encode() + b"\n",
+                         "--debug --verbose stalled stderr leaves stdout intact")
             proc.stdin.close()
             try:
                 code = proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                raise AssertionError("--debug stalled stderr is bounded by the 2 second deadline")
-            checks.equal(code, 0, "--debug stalled stderr exits after stdin EOF")
+                raise AssertionError(
+                    "--debug --verbose unread stderr exits within the 2 second deadline")
+            checks.equal(code, 0, "--debug --verbose stalled stderr exits after stdin EOF")
+            unread_err = proc.stderr.read()
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -373,11 +377,67 @@ def check_ssh_stderr(binary):
                 except Exception:
                     pass
         dbg_stall = debug_log_path(envstall_dbg, url)
-        checks.true(dbg_stall.is_file(), "--debug stalled stderr creates the debug log")
+        checks.true(dbg_stall.is_file(), "--debug --verbose stalled stderr creates the debug log")
         if dbg_stall.is_file():
             data = dbg_stall.read_bytes()
             checks.true(b"STALL-DEBUG-MARK" in data, "--debug log keeps drained ssh stderr")
             checks.true(len(data) > 200 * 1024, "--debug log kept draining past the pipe buffer")
+            checks.true(b"DIAG runForward: shutdownStdio done, exiting 0" in data,
+                        "--debug log keeps post-deadline verbose messages")
+        checks.true(b"DIAG runForward: shutdownStdio done" not in unread_err,
+                    "post-deadline verbose messages are not written to unread stderr")
+
+        envstall_read = Env(
+            root + "/cstall-dbg-read",
+            fakebin,
+            "stalled-stderr",
+            stderr="VERBOSE-READ-MARK",
+            stdout=stall_out,
+        )
+        proc = subprocess.Popen(
+            bridge_cmd(binary, url, ["--debug", "--verbose"]),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=envstall_read.env,
+        )
+        read_chunks = []
+        try:
+            def drain_verbose():
+                while True:
+                    chunk = proc.stderr.read(65536)
+                    if not chunk:
+                        return
+                    read_chunks.append(chunk)
+
+            reader = threading.Thread(target=drain_verbose, daemon=True)
+            reader.start()
+            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+            checks.true(bool(ready), "--debug --verbose reading client gets the stdout reply")
+            line = proc.stdout.readline() if ready else b""
+            checks.equal(line, stall_out.encode() + b"\n",
+                         "--debug --verbose reading client reply is intact")
+            proc.stdin.close()
+            try:
+                code = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("--debug --verbose reading client exits within the deadline")
+            checks.equal(code, 0, "--debug --verbose reading client exits cleanly")
+            reader.join(timeout=5)
+            read_err = b"".join(read_chunks)
+            checks.true(b"VERBOSE-READ-MARK" in read_err,
+                        "reading client still gets ssh stderr with --verbose")
+            checks.true(read_err.endswith(b"DIAG runForward: shutdownStdio done, exiting 0\n"),
+                        "reading client gets the last verbose message on stderr")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
         print("stage=ssh-live-queue", flush=True)
         noise_line = b"n" * 63 + b"\n"
@@ -600,7 +660,7 @@ def check_ssh_stderr(binary):
             checks.true(b"DEBUG-LIVE-MARK" in dbg2.read_bytes(),
                         "--debug logs ssh stderr without --silent")
 
-        print(f"PASS: {checks.count} assertions; ssh --silent capture, exit status, signal, 64 KiB cap, grandchild bound, live queue/drop, regular file, 2>&1, --debug log", flush=True)
+        print(f"PASS: {checks.count} assertions; ssh --silent capture, exit status, signal, 64 KiB cap, grandchild bound, live queue/drop, regular file, 2>&1, --debug/--verbose log", flush=True)
     return checks.count
 
 
