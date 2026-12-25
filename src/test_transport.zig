@@ -255,6 +255,34 @@ test "forward stdio+tcp: stdin EOF half-closes, late reply still delivered" {
     mock.join();
 }
 
+fn mockEmpty200Main(mock: *Mock) void {
+    var c = mock.server.accept() catch return;
+    defer sockClose(&c.stream);
+    var req = readRequest(mock.alloc, &c.stream) catch return;
+    req.deinit(mock.alloc);
+    writeAll(&c.stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch return;
+}
+
+test "streamable: empty 200 response yields MalformedResponse" {
+    const alloc = std.testing.allocator;
+    var mock = try Mock.start(alloc);
+    try mock.spawn(mockEmpty200Main);
+
+    var collector = Collector{ .alloc = alloc };
+    defer collector.deinit();
+    const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/mcp", .{mock.port()});
+    defer alloc.free(url);
+    var cfg = Config{ .target = try http.parseUrl(url), .url = url, .transport = .http_only };
+    var bridge = try Bridge.init(alloc, &cfg, collector.out(), null);
+    defer bridge.deinit();
+    bridge.probed = true;
+    bridge.injectLine("{\"jsonrpc\":\"2.0\",\"id\":\"empty-200\",\"method\":\"tools/call\"}");
+    try std.testing.expect(waitFor(&bridge, &collector, "MalformedResponse"));
+    try std.testing.expect(std.mem.indexOf(u8, collector.buf.items, "\"id\":\"empty-200\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, collector.buf.items, "\n"));
+    mock.join();
+}
+
 test "legacy SSE: endpoint discovery, async response, server push" {
     var gpa_state = std.heap.GeneralPurposeAllocator(.{ .thread_safe = true }){};
     // Registered first, runs last: fail the test on leaks.

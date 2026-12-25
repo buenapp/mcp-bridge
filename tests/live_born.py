@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler
 
@@ -94,6 +95,8 @@ class Mock:
         self.large_sent = threading.Event()
         self.probe_seen = threading.Event()
         self.push_closed = [threading.Event(), threading.Event()]
+        self.accepted_post = threading.Event()
+        self.accepted_release = threading.Event()
         self.get_count = 0
         self.bridge = None
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -166,6 +169,12 @@ class Mock:
                     return
                 self.head(content_type="text/event-stream", extra={"Transfer-Encoding": "chunked"})
                 self.chunk(event(notification("notifications/message", {"data": f"push-{index + 1}"}), f"push-{index + 1}"))
+                if index == 1:
+                    mock.accepted_post.wait()
+                    mock.accepted_release.wait()
+                    self.chunk(event(result("accepted-202", {
+                        "content": [{"type": "text", "text": "after 202"}], "isError": False,
+                    }), "accepted-202"))
                 self.wfile.write(b"0\r\n\r\n")
                 conn.shutdown(socket.SHUT_WR)
                 if conn.recv(1) != b"":
@@ -274,6 +283,9 @@ class Mock:
                     self.head(status=503, content_type="text/plain", length=0)
                 elif rid == "empty-ok":
                     self.head(status=200, length=0)
+                elif rid == "accepted-202":
+                    self.reply(status=202)
+                    mock.accepted_post.set()
                 else:
                     self.reply(text_result(rid, obj["params"]["arguments"]["text"]))
 
@@ -294,6 +306,8 @@ class Mock:
         self.stopping.set()
         self.split_release.set()
         self.slow_release.set()
+        self.accepted_post.set()
+        self.accepted_release.set()
         with socket.create_connection(self.address):
             pass
         self.accept_thread.join()
@@ -409,6 +423,17 @@ def worker(binary):
             replies = [client.receive(), client.receive()]
             checks.equal(sum(obj == result("list", {"tools": [TOOL]}) for obj in replies), 1, "tools/list JSON response")
             checks.equal(sum(obj == notification("notifications/message", {"data": "push-2"}) for obj in replies), 1, "GET reconnect push")
+            client.call("accepted-202")
+            mock.accepted_post.wait()
+            time.sleep(0.3)
+            mock.accepted_release.set()
+            checks.equal(
+                client.receive_line(),
+                encode(result("accepted-202", {
+                    "content": [{"type": "text", "text": "after 202"}], "isError": False,
+                })) + b"\n",
+                "202 empty body waits for exactly one GET stream response line",
+            )
             mock.push_closed[1].wait()
             client.call("json", "caf\u00e9 / quoted \"value\" / newline\nend")
             checks.equal(client.receive(), text_result("json", "caf\u00e9 / quoted \"value\" / newline\nend"), "tools/call JSON round trip")
@@ -519,7 +544,7 @@ def worker(binary):
                 checks.equal(attempts[1][4] != attempts[0][4], True, f"{rid} retry uses fresh socket")
                 checks.equal(attempts[0][3], attempts[1][3], f"{rid} retry preserves exact request")
             checks.equal(mock.attempts["peer-close"], 1, "fresh peer-close failure is not retried")
-            checks.equal(len(posts), 29, "exact upstream POST count including two notifications and retries")
+            checks.equal(len(posts), 30, "exact upstream POST count including two notifications and retries")
             print(f"PASS: {checks.count} assertions; JSON initialize/list/call, single-line server payloads, chunked split SSE, UTF-8, typed IDs, notifications, concurrent out-of-order multiplexing, 4 MiB backpressure, connection refusal, truncated headers/chunks, peer EOF/errors, keep-alive retry budget, GET reconnect/resume, session DELETE", flush=True)
     finally:
         try:

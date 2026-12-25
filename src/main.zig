@@ -1755,7 +1755,9 @@ pub const Bridge = struct {
         } else {
             ulog.vprint("mcp-bridge: << {d} (no body)\n", .{r.status});
             const line = if (conn.role.post.line) |l| l else "";
-            if (std.mem.indexOf(u8, line, "\"method\"") != null) {
+            // 202 Accepted means the server deferred the answer to the GET
+            // stream; only other empty 2xx replies are malformed here.
+            if (r.status != 202 and std.mem.indexOf(u8, line, "\"method\"") != null) {
                 if (mcp.getRequestId(line)) |rid| {
                     self.writeTransportError(rid, "MalformedResponse");
                 }

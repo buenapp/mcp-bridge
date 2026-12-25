@@ -21,7 +21,7 @@
 - Local born integration regression: after the native build run
   `python3 tests/live_born.py --timeout 60` (optional first argument: binary).
   It uses only standard Python, ephemeral local sockets and subprocess pipes:
-  59 assertions covering single-line server payloads, JSON,
+  60 assertions covering single-line server payloads, JSON,
   fragmented/chunked SSE, UTF-8 and typed IDs, concurrent responses,
   4 MiB backpressure, refusal/truncated peers, bounded retries, GET resume
   and session deletion.
