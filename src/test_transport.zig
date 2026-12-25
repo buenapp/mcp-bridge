@@ -43,6 +43,40 @@ const Collector = struct {
     }
 };
 
+test "Out.writeLine: one line per payload and blank payloads write nothing" {
+    const alloc = std.testing.allocator;
+    var collector = Collector{ .alloc = alloc };
+    defer collector.deinit();
+    const out = collector.out();
+
+    out.writeLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n",
+        collector.buf.items,
+    );
+
+    collector.buf.clearRetainingCapacity();
+    out.writeLine("{\"id\":1}\n");
+    try std.testing.expectEqualStrings("{\"id\":1}\n", collector.buf.items);
+
+    collector.buf.clearRetainingCapacity();
+    out.writeLine("{\"id\":1}\r\n");
+    try std.testing.expectEqualStrings("{\"id\":1}\n", collector.buf.items);
+
+    collector.buf.clearRetainingCapacity();
+    out.writeLine("{\n  \"jsonrpc\": \"2.0\",\r\n  \"id\": 1,\n  \"result\": {}\n}");
+    try std.testing.expectEqualStrings("{   \"jsonrpc\": \"2.0\",   \"id\": 1,   \"result\": {} }\n", collector.buf.items);
+
+    collector.buf.clearRetainingCapacity();
+    out.writeLine("{\"id\":1,\"result\":{\"text\":\"a\\nb\"}}\n");
+    try std.testing.expectEqualStrings("{\"id\":1,\"result\":{\"text\":\"a\\nb\"}}\n", collector.buf.items);
+
+    collector.buf.clearRetainingCapacity();
+    out.writeLine("");
+    out.writeLine(" \t\r\n  ");
+    try std.testing.expectEqual(@as(usize, 0), collector.buf.items.len);
+}
+
 /// Step the loop until the collector contains `needle` (bounded ~5s).
 fn waitFor(bridge: *Bridge, collector: *Collector, needle: []const u8) bool {
     var rounds: usize = 0;
