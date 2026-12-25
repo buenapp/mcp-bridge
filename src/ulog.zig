@@ -21,8 +21,34 @@ const builtin = @import("builtin");
 pub var silent: bool = false;
 pub var verbose: bool = false;
 
+/// Optional loop-owned stderr sink (forward ssh --debug live queue).
+pub const StderrSink = struct {
+    ctx: *anyopaque,
+    writeFn: *const fn (ctx: *anyopaque, bytes: []const u8) void,
+};
+pub var stderr_sink: ?StderrSink = null;
+
+/// Latched once the ssh live queue deadline expires with output pending;
+/// later bridge messages still reach the debug log but not stderr.
+var stderr_suppressed: bool = false;
+
+/// Suppress stderr for the rest of the process and drop any Bridge sink.
+pub fn suppressStderr() void {
+    stderr_suppressed = true;
+    stderr_sink = null;
+}
+
 var debug_file: ?std.fs.File = null;
 var mu: std.Thread.Mutex = .{};
+
+fn stderrWrite(bytes: []const u8) void {
+    if (stderr_suppressed) return;
+    if (stderr_sink) |sink| {
+        sink.writeFn(sink.ctx, bytes);
+        return;
+    }
+    std.debug.print("{s}", .{bytes});
+}
 
 /// Open the --debug log file (append). Failures are silent — diagnostics
 /// must never break the bridge.
@@ -49,8 +75,18 @@ fn emit(comptime class: Class, comptime fmt: []const u8, args: anytype) void {
 
     var buf: [4096]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, fmt, args) catch return;
-    if (to_stderr) std.debug.print("{s}", .{msg});
+    if (to_stderr) stderrWrite(msg);
     writeDebugFile(msg);
+}
+
+/// Raw bytes to stderr regardless of --silent (captured ssh stderr flush).
+pub fn stderrRaw(bytes: []const u8) void {
+    stderrWrite(bytes);
+}
+
+/// Append raw bytes to the --debug log when one is open.
+pub fn debugRaw(bytes: []const u8) void {
+    writeDebugFile(bytes);
 }
 
 fn writeDebugFile(msg: []const u8) void {
@@ -76,7 +112,7 @@ pub fn stdLogFn(
     var buf: [4096]u8 = undefined;
     const prefix = if (scope == .default) "" else "(" ++ @tagName(scope) ++ ") ";
     const msg = std.fmt.bufPrint(&buf, level.asText() ++ ": " ++ prefix ++ format ++ "\n", args) catch return;
-    if (to_stderr) std.debug.print("{s}", .{msg});
+    if (to_stderr) stderrWrite(msg);
     writeDebugFile(msg);
 }
 
