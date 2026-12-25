@@ -82,9 +82,29 @@ pub const Out = struct {
         self.writeFn(self.ctx, bytes);
     }
 
-    /// One JSON-RPC message per line.
+    /// One JSON-RPC message per line. Empty or whitespace-only payloads
+    /// write nothing. Raw CR/LF bytes are JSON whitespace outside strings,
+    /// so line-break runs collapse to one space; escaped "\n" is untouched.
     pub fn writeLine(self: *const Out, bytes: []const u8) void {
-        self.writeFn(self.ctx, bytes);
+        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+        if (trimmed.len == 0) return;
+        if (std.mem.indexOfAny(u8, trimmed, "\r\n") == null) {
+            self.writeFn(self.ctx, trimmed);
+            self.writeFn(self.ctx, "\n");
+            return;
+        }
+        var start: usize = 0;
+        var i: usize = 0;
+        while (i < trimmed.len) : (i += 1) {
+            if (trimmed[i] != '\r' and trimmed[i] != '\n') continue;
+            if (i > start) self.writeFn(self.ctx, trimmed[start..i]);
+            var j = i + 1;
+            while (j < trimmed.len and (trimmed[j] == '\r' or trimmed[j] == '\n')) j += 1;
+            self.writeFn(self.ctx, " ");
+            start = j;
+            i = j - 1;
+        }
+        if (start < trimmed.len) self.writeFn(self.ctx, trimmed[start..]);
         self.writeFn(self.ctx, "\n");
     }
 };
@@ -1729,11 +1749,19 @@ pub const Bridge = struct {
             }
         }
 
-        if (r.body.len > 0) {
+        if (std.mem.trim(u8, r.body, " \t\r\n").len > 0) {
             ulog.vprint("mcp-bridge: << {d} {s}\n", .{ r.status, r.body });
             self.writeServerPayload(r.body);
         } else {
             ulog.vprint("mcp-bridge: << {d} (no body)\n", .{r.status});
+            const line = if (conn.role.post.line) |l| l else "";
+            // 202 Accepted means the server deferred the answer to the GET
+            // stream; only other empty 2xx replies are malformed here.
+            if (r.status != 202 and std.mem.indexOf(u8, line, "\"method\"") != null) {
+                if (mcp.getRequestId(line)) |rid| {
+                    self.writeTransportError(rid, "MalformedResponse");
+                }
+            }
         }
 
         // Keep-alive JSON conns return to the idle pool (never mid-
