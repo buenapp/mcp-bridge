@@ -24,6 +24,11 @@
   53 assertions covering JSON, fragmented/chunked SSE, UTF-8 and typed IDs,
   concurrent responses, 4 MiB backpressure, refusal/truncated peers,
   bounded retries, GET resume and session deletion.
+- Local stdio+ssh forward regression: after the native build run
+  `python3 tests/live_ssh.py --timeout 60` (optional binary argument). POSIX
+  only; puts a fake ssh first in PATH: 40 assertions covering --silent
+  capture/limits, exit statuses/signals, the stdout EOF deadline, stalled
+  stderr with inherit and --debug, live relay and debug logging.
 
 ## FreeBSD packages (supported releases change every 6–9 months)
 - `.forgejo/workflows/freebsd-packages.yml` builds one .pkg per FreeBSD major

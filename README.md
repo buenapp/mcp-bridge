@@ -190,14 +190,16 @@ mcp-bridge stdio+ssh://admin@host:2222/opt/bin/vnc-mcp-server --verbose
   (POSIX and Windows; OpenSSH ships with Windows 10+). Auth comes from
   your own `~/.ssh` config/keys/agent. The remote path must be absolute;
   everything is shell-quoted.
-- **SSH stderr and `--silent`.** Without `--silent`, the ssh child's
-  stderr (ssh's own diagnostics and the remote server's stderr) is relayed
-  live to the bridge's stderr. With `--silent`, it is captured instead of
-  relayed; when ssh exits on its own with a non-zero status or a signal,
-  the captured text is written to stderr (last 64 KiB; a notice says when
-  earlier output was dropped). Exit status 0, or ssh stopped by the bridge
-  during a normal shutdown, writes nothing. With `--debug`, ssh's stderr
-  is also appended to the debug log whether or not `--silent` is set.
+- **SSH stderr and `--silent`.** Without `--silent` and without `--debug`,
+  the ssh child inherits stderr as before. With `--silent`, stderr is
+  captured instead of relayed; when ssh exits on its own with a non-zero
+  status or a signal, the captured text is written to stderr (last 64 KiB;
+  a notice says when earlier output was dropped). Exit status 0, or ssh
+  stopped by the bridge during a normal shutdown, writes nothing. With
+  `--debug`, ssh's stderr is appended to the debug log whether or not
+  `--silent` is set; an unread stderr pipe never blocks the loop or stdout.
+  After ssh closes stdout, the bridge waits at most 2 seconds for its exit
+  and remaining stderr, then kills and reaps it.
 - `--ignore-tool` still filters `tools/list` both ways. HTTP-only flags
   (`--header`, `--oauth*`, `--transport`, ...) are rejected in this mode —
   there is no HTTP leg for them to act on.

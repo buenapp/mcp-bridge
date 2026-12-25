@@ -84,6 +84,34 @@ elif mode == "grandchild-stderr":
     subprocess.Popen(["/bin/sh", "-c", "cat >/dev/null"], stdout=subprocess.DEVNULL)
     write_err(marker + b"\n")
     sys.exit(255)
+elif mode == "stdout-closed-alive":
+    write_err(marker + b"\n")
+    os.close(1)
+    import time
+    time.sleep(20)
+    sys.exit(0)
+elif mode == "close-stdout-late-stderr":
+    import time
+    os.close(1)
+    time.sleep(0.4)
+    write_err(marker + b"\n")
+    sys.exit(255)
+elif mode == "stalled-stderr":
+    import threading
+    import time
+    write_err(marker + b"\n")
+
+    def noise():
+        line = b"n" * 63 + b"\n"
+        for _ in range(4000):
+            os.write(2, line)
+
+    threading.Thread(target=noise, daemon=True).start()
+    time.sleep(0.5)
+    sys.stdout.buffer.write(out_line + b"\n")
+    sys.stdout.buffer.flush()
+    sys.stdin.buffer.read()
+    sys.exit(0)
 else:
     sys.exit(97)
 '''
@@ -244,6 +272,93 @@ def check_ssh_stderr(binary):
                         "child exit flushes stderr without waiting for a grandchild EOF")
         except subprocess.TimeoutExpired:
             raise AssertionError("bridge waited unbounded for grandchild-held stderr")
+
+        print("stage=ssh-stdout-eof-deadline", flush=True)
+        envclosed = Env(root + "/cclosed", fakebin, "stdout-closed-alive", stderr="BRIDGE-KILLED")
+        begin = time.monotonic()
+        try:
+            res = run_bridge(binary, envclosed.env, url, ["--silent"], timeout=8)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("stdout EOF deadline kills live ssh within the 2 second grace")
+        elapsed = time.monotonic() - begin
+        checks.true(elapsed >= 1.5, "stdout EOF waits before killing a live ssh")
+        checks.true(elapsed < 6.0, "stdout EOF kills a live ssh after the 2 second grace")
+        checks.equal(res.stderr, b"", "bridge-killed ssh stderr is discarded under --silent")
+
+        envlate = Env(root + "/clate", fakebin, "close-stdout-late-stderr", stderr="LATE-STDERR")
+        res = run_bridge(binary, envlate.env, url, ["--silent"], timeout=8)
+        checks.true(b"LATE-STDERR\n" in res.stderr,
+                    "stderr arriving just after stdout EOF is still captured and flushed")
+
+        print("stage=ssh-stalled-stderr", flush=True)
+        stall_out = '{"jsonrpc":"2.0","id":1,"result":{}}'
+        envstall = Env(
+            root + "/cstall",
+            fakebin,
+            "stalled-stderr",
+            stderr="STALL-MARK",
+            stdout=stall_out,
+        )
+        proc = subprocess.Popen(
+            bridge_cmd(binary, url, []),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=envstall.env,
+        )
+        try:
+            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+            checks.true(bool(ready), "stdout reply arrives while inherited ssh stderr is unread")
+            line = proc.stdout.readline() if ready else b""
+            checks.equal(line, stall_out.encode() + b"\n", "stalled stderr leaves the stdout reply intact")
+            proc.stdin.close()
+            checks.equal(proc.wait(timeout=5), 0, "stalled stderr exits cleanly after stdin EOF")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        envstall_dbg = Env(
+            root + "/cstall-dbg",
+            fakebin,
+            "stalled-stderr",
+            stderr="STALL-DEBUG-MARK",
+            stdout=stall_out,
+        )
+        proc = subprocess.Popen(
+            bridge_cmd(binary, url, ["--debug"]),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=envstall_dbg.env,
+        )
+        try:
+            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+            checks.true(bool(ready), "--debug stdout reply arrives while stderr is unread")
+            line = proc.stdout.readline() if ready else b""
+            checks.equal(line, stall_out.encode() + b"\n", "--debug stalled stderr leaves stdout intact")
+            proc.stdin.close()
+            checks.equal(proc.wait(timeout=5), 0, "--debug stalled stderr exits after stdin EOF")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        dbg_stall = debug_log_path(envstall_dbg, url)
+        checks.true(dbg_stall.is_file(), "--debug stalled stderr creates the debug log")
+        if dbg_stall.is_file():
+            data = dbg_stall.read_bytes()
+            checks.true(b"STALL-DEBUG-MARK" in data, "--debug log keeps drained ssh stderr")
+            checks.true(len(data) > 200 * 1024, "--debug log kept draining past the pipe buffer")
 
         print("stage=ssh-live-and-debug", flush=True)
         envlive = Env(root + "/clive", fakebin, "live", stderr="LIVE-LINE")
