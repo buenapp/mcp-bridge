@@ -89,6 +89,52 @@ pub const Out = struct {
     }
 };
 
+/// Append live stderr bytes to a bounded queue, dropping the oldest data
+/// when full so the final text survives. The first drop schedules one notice.
+fn queueLiveBytes(
+    alloc: std.mem.Allocator,
+    queue: *std.ArrayList(u8),
+    bytes: []const u8,
+    dropped: *usize,
+    noticed: *bool,
+    notice_pending: *bool,
+    notice_off: *usize,
+) void {
+    if (bytes.len == 0) return;
+    var lost: usize = 0;
+    if (bytes.len >= ssh_stderr_live_max) {
+        lost += queue.items.len + (bytes.len - ssh_stderr_live_max);
+        queue.clearRetainingCapacity();
+        const tail = bytes[bytes.len - ssh_stderr_live_max ..];
+        queue.appendSlice(alloc, tail) catch {
+            lost += tail.len;
+            queue.clearRetainingCapacity();
+        };
+    } else {
+        queue.appendSlice(alloc, bytes) catch {
+            lost += bytes.len;
+        };
+        if (queue.items.len > ssh_stderr_live_max) {
+            const excess = queue.items.len - ssh_stderr_live_max;
+            std.mem.copyForwards(
+                u8,
+                queue.items[0..ssh_stderr_live_max],
+                queue.items[excess..],
+            );
+            queue.items.len = ssh_stderr_live_max;
+            lost += excess;
+        }
+    }
+    if (lost > 0) {
+        dropped.* += lost;
+        if (!noticed.*) {
+            noticed.* = true;
+            notice_pending.* = true;
+            notice_off.* = 0;
+        }
+    }
+}
+
 const SpawnedSsh = struct {
     child: evport.process.Child,
     wr_fd: i32,
@@ -275,11 +321,15 @@ var fwd_child_sentinel: u8 = 0;
 
 /// ssh post-stdout-EOF grace deadline timer.
 var fwd_deadline_sentinel: u8 = 0;
+/// POSIX ssh live stderr write interest (also Windows live writer idle wake).
+var fwd_stderr_live_sentinel: u8 = 0;
 
 /// ssh stderr kept for the --silent abnormal-exit flush.
 const ssh_stderr_capture_max = 64 * 1024;
-/// Best-effort live stderr queue bound when --debug and stderr is unread.
-const ssh_stderr_live_max = 64 * 1024;
+/// Live stderr queue bound under --debug: 1 MiB, four times the 256 KiB
+/// burst target and well above a typical 64 KiB pipe buffer.
+const ssh_stderr_live_max: usize = 1024 * 1024;
+const ssh_stderr_live_notice = "mcp-bridge: ssh stderr live output was dropped\n";
 /// After stdout EOF, how long ssh may still deliver its exit/stderr.
 const ssh_exit_grace_ns: u64 = 2 * std.time.ns_per_s;
 const fwd_deadline_timer_id: u32 = 1;
@@ -311,6 +361,8 @@ pub const Bridge = struct {
     /// silently discarding output like a bare `> log.txt` would hit.
     stdout_direct: bool = false,
     stdout_dead: bool = false, // EPIPE: the IDE is gone; drop queued output
+    stdout_orig_flags: usize = 0,
+    stdout_nonblock_changed: bool = false,
 
     // ---- Windows stdio relay (libuv pattern for non-overlappable IDE
     // pipes — see win_stdio comment on attachStdio) ----
@@ -387,6 +439,7 @@ pub const Bridge = struct {
             self.stdin_carry.deinit(self.alloc);
             self.stdout_q.deinit(self.alloc);
         }
+        if (!platform.is_windows) self.restoreStdoutFlags();
         if (self.fwd) |*f| {
             f.addrs.deinit();
             // Same rule as the stdio relays above: on Windows these buffers
@@ -396,6 +449,9 @@ pub const Bridge = struct {
                 f.write_q.deinit(self.alloc);
                 f.carry.deinit(self.alloc);
                 f.stderr_buf.deinit(self.alloc);
+                f.stderr_live_q.deinit(self.alloc);
+                self.fwdRestoreStderrFlags(f);
+                self.fwdClearStderrSink();
             }
         }
         if (self.session_id) |sid| self.alloc.free(sid);
@@ -448,6 +504,22 @@ pub const Bridge = struct {
         thread: ?std.Thread = null,
     };
 
+    pub const WinLiveStderr = struct {
+        mutex: std.Thread.Mutex = .{},
+        queue: std.ArrayList(u8) = .empty,
+        dropped: usize = 0,
+        notice_pending: bool = false,
+        notice_off: usize = 0,
+        noticed: bool = false,
+        event: ?@import("win.zig").HANDLE = null,
+        handle: ?@import("win.zig").HANDLE = null,
+        thread: ?std.Thread = null,
+        quit: bool = false,
+        busy: bool = false,
+        done: bool = false,
+        dead: bool = false,
+    };
+
     pub const ChildWaitRelay = struct {
         mutex: std.Thread.Mutex = .{},
         done: bool = false,
@@ -485,6 +557,12 @@ pub const Bridge = struct {
         stderr_done: bool = true,
         stderr_orig_flags: usize = 0,
         stderr_nonblock_changed: bool = false,
+        stderr_live_q: std.ArrayList(u8) = .empty,
+        stderr_live_dropped: usize = 0,
+        stderr_live_notice_pending: bool = false,
+        stderr_live_notice_off: usize = 0,
+        stderr_live_noticed: bool = false,
+        stderr_live_fallback: bool = false,
         deadline_armed: bool = false,
         grace_expired: bool = false,
         child_exit: ?ChildExit = null,
@@ -506,7 +584,7 @@ pub const Bridge = struct {
         relay_in: StdinRelay = .{}, // child stdout → loop mailbox
         relay_out: StdoutRelay = .{}, // loop → child stdin queue
         relay_err: StderrRelay = .{}, // child stderr → loop mailbox
-        relay_err_live: StdoutRelay = .{}, // --debug live stderr writer queue
+        stderr_live_win: WinLiveStderr = .{}, // --debug live stderr writer
         wait_relay: ChildWaitRelay = .{}, // child wait → loop wake
         /// Windows: write end of the OVERLAPPED pipe serving as the ssh
         /// child's stdin. Owned here because std.process.Child cannot be
@@ -531,10 +609,35 @@ pub const Bridge = struct {
             return;
         }
         setNonBlocking(std.posix.STDIN_FILENO);
-        setNonBlocking(std.posix.STDOUT_FILENO);
+        if (std.posix.fcntl(std.posix.STDOUT_FILENO, std.posix.F.GETFL, 0)) |flags| {
+            self.stdout_orig_flags = flags;
+            var o: std.posix.O = @bitCast(@as(u32, @truncate(flags)));
+            if (!o.NONBLOCK) {
+                o.NONBLOCK = true;
+                if (std.posix.fcntl(
+                    std.posix.STDOUT_FILENO,
+                    std.posix.F.SETFL,
+                    @as(usize, @as(u32, @bitCast(o))),
+                )) |_| {
+                    self.stdout_nonblock_changed = true;
+                } else |_| {}
+            }
+        } else |_| {
+            setNonBlocking(std.posix.STDOUT_FILENO);
+        }
         self.evp.monitorRead(std.posix.STDIN_FILENO, @as(?*anyopaque, &stdin_sentinel));
         self.stdin_active = true;
         self.stdout_is_fd = true;
+    }
+
+    fn restoreStdoutFlags(self: *Bridge) void {
+        if (platform.is_windows or !self.stdout_nonblock_changed) return;
+        _ = std.posix.fcntl(
+            std.posix.STDOUT_FILENO,
+            std.posix.F.SETFL,
+            self.stdout_orig_flags,
+        ) catch {};
+        self.stdout_nonblock_changed = false;
     }
 
     fn attachStdioWin(self: *Bridge) void {
@@ -641,6 +744,7 @@ pub const Bridge = struct {
     /// blocking ReadFile — it dies with the process. The writer is signaled
     /// and joined (its queue is already drained: isDone waited for it).
     pub fn shutdownStdio(self: *Bridge) void {
+        self.restoreStdoutFlags();
         if (!platform.is_windows) return;
         if (self.stdout_relay.thread) |th| {
             self.stdout_relay.mutex.lock();
@@ -805,7 +909,10 @@ pub const Bridge = struct {
         setNonBlocking(f.wr_fd);
         if (pipe_stderr) {
             setNonBlocking(f.err_fd);
-            if (self.cfg.debug and !self.cfg.silent) self.fwdSetStderrNonBlocking(f);
+            if (self.cfg.debug and !self.cfg.silent) {
+                self.fwdSetStderrNonBlocking(f);
+                self.fwdSetStderrSink();
+            }
         }
         try self.evp.watchProcess(f.proc.?.handle, @as(?*anyopaque, &fwd_child_sentinel));
         self.evp.monitorRead(f.rd_fd, @as(?*anyopaque, &remote_sentinel));
@@ -870,11 +977,12 @@ pub const Bridge = struct {
         if (pipe_stderr) {
             f.relay_err.thread = std.Thread.spawn(.{}, fwdStderrReaderMain, .{self}) catch return error.SpawnFailed;
             if (self.cfg.debug and !self.cfg.silent) {
-                f.relay_err_live.handle = win_mod.GetStdHandle(w.STD_ERROR_HANDLE);
-                if (f.relay_err_live.handle != null) {
-                    f.relay_err_live.event = win_mod.CreateEventExW(null, null, 0, 0x1F0003);
-                    if (f.relay_err_live.event != null) {
-                        f.relay_err_live.thread = std.Thread.spawn(.{}, fwdStderrLiveWriterMain, .{self}) catch null;
+                f.stderr_live_win.handle = win_mod.GetStdHandle(w.STD_ERROR_HANDLE);
+                if (f.stderr_live_win.handle != null) {
+                    f.stderr_live_win.event = win_mod.CreateEventExW(null, null, 0, 0x1F0003);
+                    if (f.stderr_live_win.event != null) {
+                        f.stderr_live_win.thread = std.Thread.spawn(.{}, fwdStderrLiveWriterMain, .{self}) catch null;
+                        if (f.stderr_live_win.thread != null) self.fwdSetStderrSink();
                     }
                 }
             }
@@ -1145,6 +1253,7 @@ pub const Bridge = struct {
     /// Close the remote fds/handles; never stage anything for them again.
     fn fwdTeardown(self: *Bridge, f: *FwdState) void {
         self.fwdCancelDeadline(f);
+        self.fwdClearStderrSink();
         if (platform.is_windows) {
             // Reader threads die on handle close; tell the writers to quit
             // after draining (the writer closes child stdin itself).
@@ -1152,10 +1261,23 @@ pub const Bridge = struct {
             f.relay_out.quit = true;
             f.relay_out.mutex.unlock();
             if (f.relay_out.event) |e| _ = @import("win.zig").SetEvent(e);
-            f.relay_err_live.mutex.lock();
-            f.relay_err_live.quit = true;
-            f.relay_err_live.mutex.unlock();
-            if (f.relay_err_live.event) |e| _ = @import("win.zig").SetEvent(e);
+            const live = &f.stderr_live_win;
+            var join_live = false;
+            live.mutex.lock();
+            const live_safe = live.thread == null or live.done or live.dead or
+                (live.queue.items.len == 0 and !live.notice_pending and !live.busy);
+            if (live.thread != null) {
+                live.quit = true;
+                if (!f.grace_expired or live_safe) join_live = true;
+            }
+            live.mutex.unlock();
+            if (live.event) |e| _ = @import("win.zig").SetEvent(e);
+            if (join_live) {
+                if (live.thread) |th| {
+                    th.join();
+                    live.thread = null;
+                }
+            }
             if (f.relay_out.thread == null) {
                 if (f.win_stdin_wr) |wh| {
                     _ = @import("win.zig").CloseHandle(wh);
@@ -1186,6 +1308,7 @@ pub const Bridge = struct {
             }
         } else {
             self.fwdCloseReadSide(f);
+            self.evp.cancelWrite(std.posix.STDERR_FILENO);
             if (f.wr_fd >= 0) {
                 self.evp.cancelWrite(f.wr_fd);
                 self.evp.purgeFd(f.wr_fd);
@@ -1198,6 +1321,9 @@ pub const Bridge = struct {
                 std.posix.close(f.err_fd);
                 f.err_fd = -1;
             }
+            f.stderr_live_q.clearRetainingCapacity();
+            f.stderr_live_notice_pending = false;
+            f.stderr_live_notice_off = 0;
         }
         if (!platform.is_windows) {
             if (f.proc) |*p| {
@@ -1324,6 +1450,170 @@ pub const Bridge = struct {
         self.fwdSshMaybeFinish(f);
     }
 
+    fn fwdSetStderrSink(self: *Bridge) void {
+        ulog.stderr_sink = .{ .ctx = @ptrCast(self), .writeFn = fwdStderrSinkWriteFn };
+    }
+
+    fn fwdClearStderrSink(self: *Bridge) void {
+        if (ulog.stderr_sink) |sink| {
+            if (sink.ctx == @as(*anyopaque, @ptrCast(self))) ulog.stderr_sink = null;
+        }
+    }
+
+    fn fwdStderrSinkWriteFn(ctx: *anyopaque, bytes: []const u8) void {
+        const self: *Bridge = @ptrCast(@alignCast(ctx));
+        if (self.fwd) |*f| {
+            if (f.ssh_finished) return;
+            if (platform.is_windows) {
+                self.fwdQueueStderrLiveWin(f, bytes);
+            } else {
+                self.fwdQueueStderrLivePosix(f, bytes);
+            }
+        }
+    }
+
+    fn fwdQueueStderrLivePosix(self: *Bridge, f: *FwdState, bytes: []const u8) void {
+        if (platform.is_windows) return;
+        queueLiveBytes(
+            self.alloc,
+            &f.stderr_live_q,
+            bytes,
+            &f.stderr_live_dropped,
+            &f.stderr_live_noticed,
+            &f.stderr_live_notice_pending,
+            &f.stderr_live_notice_off,
+        );
+        self.fwdFlushStderrLivePosix(f);
+    }
+
+    fn fwdFlushStderrLivePosix(self: *Bridge, f: *FwdState) void {
+        if (platform.is_windows) return;
+        if (f.stderr_live_fallback) {
+            self.fwdFlushStderrLiveBlocking(f);
+            return;
+        }
+        while (true) {
+            if (f.stderr_live_notice_pending) {
+                const rest = ssh_stderr_live_notice[f.stderr_live_notice_off..];
+                const n = std.posix.write(std.posix.STDERR_FILENO, rest) catch |err| switch (err) {
+                    error.WouldBlock => {
+                        self.evp.wantWrite(std.posix.STDERR_FILENO, @as(?*anyopaque, &fwd_stderr_live_sentinel));
+                        return;
+                    },
+                    else => {
+                        self.fwdDropStderrLiveUnwritable(f);
+                        return;
+                    },
+                };
+                if (n == 0) {
+                    self.fwdDropStderrLiveUnwritable(f);
+                    return;
+                }
+                f.stderr_live_notice_off += n;
+                if (f.stderr_live_notice_off >= ssh_stderr_live_notice.len) {
+                    f.stderr_live_notice_pending = false;
+                    f.stderr_live_notice_off = 0;
+                }
+                if (f.stderr_live_notice_pending) continue;
+            }
+            if (f.stderr_live_q.items.len == 0) {
+                self.evp.cancelWrite(std.posix.STDERR_FILENO);
+                self.fwdSshMaybeFinish(f);
+                return;
+            }
+            const n = std.posix.write(std.posix.STDERR_FILENO, f.stderr_live_q.items) catch |err| switch (err) {
+                error.WouldBlock => {
+                    self.evp.wantWrite(std.posix.STDERR_FILENO, @as(?*anyopaque, &fwd_stderr_live_sentinel));
+                    return;
+                },
+                else => {
+                    self.fwdDropStderrLiveUnwritable(f);
+                    return;
+                },
+            };
+            if (n == 0) {
+                self.fwdDropStderrLiveUnwritable(f);
+                return;
+            }
+            const rest = f.stderr_live_q.items.len - n;
+            std.mem.copyForwards(u8, f.stderr_live_q.items[0..rest], f.stderr_live_q.items[n..]);
+            f.stderr_live_q.items.len = rest;
+        }
+    }
+
+    fn fwdDropStderrLiveUnwritable(self: *Bridge, f: *FwdState) void {
+        f.stderr_live_q.clearRetainingCapacity();
+        f.stderr_live_notice_pending = false;
+        f.stderr_live_notice_off = 0;
+        if (!platform.is_windows) self.evp.cancelWrite(std.posix.STDERR_FILENO);
+        self.fwdSshMaybeFinish(f);
+    }
+
+    fn fwdFlushStderrLiveBlocking(self: *Bridge, f: *FwdState) void {
+        if (platform.is_windows) return;
+        if (f.stderr_live_notice_pending) {
+            const rest = ssh_stderr_live_notice[f.stderr_live_notice_off..];
+            var off: usize = 0;
+            while (off < rest.len) {
+                const n = std.posix.write(std.posix.STDERR_FILENO, rest[off..]) catch break;
+                if (n == 0) break;
+                off += n;
+            }
+            f.stderr_live_notice_off += off;
+            if (f.stderr_live_notice_off >= ssh_stderr_live_notice.len) {
+                f.stderr_live_notice_pending = false;
+                f.stderr_live_notice_off = 0;
+            }
+        }
+        var off: usize = 0;
+        while (off < f.stderr_live_q.items.len) {
+            const n = std.posix.write(std.posix.STDERR_FILENO, f.stderr_live_q.items[off..]) catch break;
+            if (n == 0) break;
+            off += n;
+        }
+        if (off > 0) {
+            const rest = f.stderr_live_q.items.len - off;
+            std.mem.copyForwards(u8, f.stderr_live_q.items[0..rest], f.stderr_live_q.items[off..]);
+            f.stderr_live_q.items.len = rest;
+        }
+        self.fwdSshMaybeFinish(f);
+    }
+
+    fn fwdFallbackStderrLive(self: *Bridge, f: *FwdState) void {
+        if (platform.is_windows) return;
+        f.stderr_live_fallback = true;
+        self.evp.cancelWrite(std.posix.STDERR_FILENO);
+        self.fwdRestoreStderrFlags(f);
+        self.fwdFlushStderrLiveBlocking(f);
+    }
+
+    fn onFwdStderrLiveEvent(self: *Bridge, ev: evport.Event) void {
+        if (platform.is_windows) {
+            if (self.fwd) |*f| self.fwdSshMaybeFinish(f);
+            return;
+        }
+        if (self.fwd) |*f| {
+            if (f.ssh_finished) return;
+            if (ev.err) {
+                self.fwdFallbackStderrLive(f);
+            } else if (ev.writable) {
+                self.fwdFlushStderrLivePosix(f);
+            }
+        }
+    }
+
+    fn fwdStderrLiveDrained(self: *Bridge, f: *FwdState) bool {
+        _ = self;
+        if (platform.is_windows) {
+            const r = &f.stderr_live_win;
+            r.mutex.lock();
+            defer r.mutex.unlock();
+            return r.thread == null or r.done or r.dead or
+                (r.queue.items.len == 0 and !r.notice_pending and !r.busy);
+        }
+        return f.stderr_live_q.items.len == 0 and !f.stderr_live_notice_pending;
+    }
+
     /// Record ssh stderr: relay live (when enabled), capture last 64 KiB for
     /// --silent, and copy every chunk to the --debug log even on OOM.
     fn fwdHandleStderrChunk(self: *Bridge, f: *FwdState, bytes: []const u8) void {
@@ -1343,10 +1633,10 @@ pub const Bridge = struct {
             } else |_| {
                 f.stderr_dropped += bytes.len;
             }
-        } else if (!platform.is_windows) {
-            // --debug without --silent on POSIX: live copy is nonblocking
-            // and best effort; the debug log below keeps every byte.
-            _ = std.posix.write(std.posix.STDERR_FILENO, bytes) catch {};
+        } else if (platform.is_windows) {
+            self.fwdQueueStderrLiveWin(f, bytes);
+        } else {
+            self.fwdQueueStderrLivePosix(f, bytes);
         }
         if (self.cfg.debug) ulog.debugRaw(bytes);
     }
@@ -1499,6 +1789,7 @@ pub const Bridge = struct {
         if (f.ssh_finished) return;
         if (std.meta.activeTag(f.target) != .ssh) return;
         if (!f.remote_eof or f.child_exit == null or !f.stderr_done) return;
+        if (!f.grace_expired and !self.fwdStderrLiveDrained(f)) return;
         self.fwdCancelDeadline(f);
         if (self.cfg.silent and !f.child_killed) {
             const failed = switch (f.child_exit.?) {
@@ -1578,20 +1869,26 @@ pub const Bridge = struct {
             }
             f.relay_err.buf.appendSlice(self.alloc, tmp[0..n]) catch {};
             f.relay_err.mutex.unlock();
-            if (!self.cfg.silent) self.fwdQueueStderrLiveWin(f, tmp[0..n]);
             self.evp.post(@as(*anyopaque, @constCast(&fwd_stderr_sentinel)), null, n);
         }
     }
 
-    /// Windows: best-effort live stderr writer queue for --debug without
-    /// --silent; a blocked parent stderr never blocks the reader or loop.
+    /// Windows: bounded live stderr queue for --debug without --silent.
+    /// The loop thread appends; the writer thread drains off the loop.
     fn fwdQueueStderrLiveWin(self: *Bridge, f: *FwdState, bytes: []const u8) void {
-        const r = &f.relay_err_live;
-        if (r.event == null) return;
+        const r = &f.stderr_live_win;
+        if (r.event == null or r.thread == null) return;
         r.mutex.lock();
-        if (!r.dead and r.queue.items.len < ssh_stderr_live_max) {
-            const room = ssh_stderr_live_max - r.queue.items.len;
-            r.queue.appendSlice(self.alloc, bytes[0..@min(bytes.len, room)]) catch {};
+        if (!r.dead) {
+            queueLiveBytes(
+                self.alloc,
+                &r.queue,
+                bytes,
+                &r.dropped,
+                &r.noticed,
+                &r.notice_pending,
+                &r.notice_off,
+            );
         }
         r.mutex.unlock();
         _ = @import("win.zig").SetEvent(r.event.?);
@@ -1600,31 +1897,69 @@ pub const Bridge = struct {
     fn fwdStderrLiveWriterMain(self: *Bridge) void {
         const win = @import("win.zig");
         const f = &self.fwd.?;
-        const h: win.HANDLE = f.relay_err_live.handle orelse return;
-        const r = &f.relay_err_live;
+        const r = &f.stderr_live_win;
+        const h: win.HANDLE = r.handle orelse return;
         while (true) {
-            _ = std.os.windows.WaitForSingleObject(r.event.?, win.INFINITE) catch {};
-            while (true) {
-                r.mutex.lock();
-                if (r.queue.items.len == 0) {
-                    const done = r.quit;
-                    r.mutex.unlock();
-                    if (done) return;
-                    break;
+            var buf: [4096]u8 = undefined;
+            var len: usize = 0;
+            r.mutex.lock();
+            if (r.notice_pending) {
+                const rest = ssh_stderr_live_notice[r.notice_off..];
+                len = @min(rest.len, buf.len);
+                @memcpy(buf[0..len], rest[0..len]);
+                r.notice_off += len;
+                if (r.notice_off >= ssh_stderr_live_notice.len) {
+                    r.notice_pending = false;
+                    r.notice_off = 0;
                 }
-                const chunk = r.queue.toOwnedSlice(self.alloc) catch {
-                    r.mutex.unlock();
-                    break;
-                };
+                r.busy = true;
+            } else if (r.queue.items.len > 0) {
+                len = @min(r.queue.items.len, buf.len);
+                @memcpy(buf[0..len], r.queue.items[0..len]);
+                const rest = r.queue.items.len - len;
+                std.mem.copyForwards(u8, r.queue.items[0..rest], r.queue.items[len..]);
+                r.queue.items.len = rest;
+                r.busy = true;
+            } else if (r.quit) {
+                r.done = true;
+                r.busy = false;
                 r.mutex.unlock();
-                var off: usize = 0;
-                while (off < chunk.len) {
-                    var n: u32 = 0;
-                    if (win.WriteFile(h, chunk.ptr + off, @intCast(chunk.len - off), &n, null) == 0) break;
-                    off += n;
-                }
-                self.alloc.free(chunk);
+                return;
+            } else {
+                r.mutex.unlock();
+                _ = std.os.windows.WaitForSingleObject(r.event.?, win.INFINITE) catch {};
+                continue;
             }
+            r.mutex.unlock();
+
+            var off: usize = 0;
+            var failed = false;
+            while (off < len) {
+                var n: u32 = 0;
+                if (win.WriteFile(h, buf[off..].ptr, @intCast(len - off), &n, null) == 0) {
+                    failed = true;
+                    break;
+                }
+                off += n;
+            }
+            r.mutex.lock();
+            r.busy = false;
+            if (failed) {
+                r.dead = true;
+                r.queue.clearRetainingCapacity();
+                r.notice_pending = false;
+                r.notice_off = 0;
+                r.done = true;
+                r.mutex.unlock();
+                self.evp.post(@as(*anyopaque, @constCast(&fwd_stderr_live_sentinel)), null, 0);
+                return;
+            }
+            const empty_now = r.queue.items.len == 0 and !r.notice_pending;
+            const done_now = r.quit and empty_now;
+            if (done_now) r.done = true;
+            r.mutex.unlock();
+            if (empty_now) self.evp.post(@as(*anyopaque, @constCast(&fwd_stderr_live_sentinel)), null, 0);
+            if (done_now) return;
         }
     }
 
@@ -1931,6 +2266,10 @@ pub const Bridge = struct {
             }
             if (self.fwd != null and ev.udata == @as(?*anyopaque, &fwd_deadline_sentinel)) {
                 self.onFwdDeadline();
+                continue;
+            }
+            if (self.fwd != null and ev.udata == @as(?*anyopaque, &fwd_stderr_live_sentinel)) {
+                self.onFwdStderrLiveEvent(ev);
                 continue;
             }
             if (ev.udata) |ud| {
@@ -3350,6 +3689,7 @@ fn runForward(alloc: std.mem.Allocator, cfg: *const Config, ft: stdiofwd.Target)
     bridge.attachStdio();
     bridge.fwdStart() catch |err| {
         log.err("cannot start the forward target: {s}", .{@errorName(err)});
+        bridge.shutdownStdio();
         std.process.exit(1);
     };
     ulog.vprint("mcp-bridge: event loop starting\n", .{});

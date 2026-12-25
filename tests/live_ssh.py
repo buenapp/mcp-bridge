@@ -7,6 +7,7 @@ pipes and signals.
 """
 
 import argparse
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -112,6 +114,19 @@ elif mode == "stalled-stderr":
     sys.stdout.buffer.flush()
     sys.stdin.buffer.read()
     sys.exit(0)
+elif mode in ("burst-live", "burst-reply", "overflow-live"):
+    lines = int(os.environ.get("FAKE_SSH_LINES", "4000"))
+    sys.stderr.buffer.write((b"n" * 63 + b"\n") * lines)
+    sys.stderr.buffer.flush()
+    sys.stdin.buffer.read()
+    if mode == "burst-reply":
+        sys.stdout.buffer.write(out_line + b"\n")
+        sys.stdout.buffer.flush()
+    if mode == "overflow-live":
+        write_err(b"FINAL-OVERFLOW\n")
+    else:
+        write_err(b"FINAL-MARK\n")
+    sys.exit(0 if mode == "burst-reply" else 255)
 else:
     sys.exit(97)
 '''
@@ -343,7 +358,11 @@ def check_ssh_stderr(binary):
             line = proc.stdout.readline() if ready else b""
             checks.equal(line, stall_out.encode() + b"\n", "--debug stalled stderr leaves stdout intact")
             proc.stdin.close()
-            checks.equal(proc.wait(timeout=5), 0, "--debug stalled stderr exits after stdin EOF")
+            try:
+                code = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("--debug stalled stderr is bounded by the 2 second deadline")
+            checks.equal(code, 0, "--debug stalled stderr exits after stdin EOF")
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -359,6 +378,182 @@ def check_ssh_stderr(binary):
             data = dbg_stall.read_bytes()
             checks.true(b"STALL-DEBUG-MARK" in data, "--debug log keeps drained ssh stderr")
             checks.true(len(data) > 200 * 1024, "--debug log kept draining past the pipe buffer")
+
+        print("stage=ssh-live-queue", flush=True)
+        noise_line = b"n" * 63 + b"\n"
+        burst_expected = noise_line * 4000 + b"FINAL-MARK\n"
+        replay = '{"jsonrpc":"2.0","id":1,"result":{}}'
+
+        def spawn_burst(name, mode, args, **fake_env):
+            env = Env(root + "/" + name, fakebin, mode, **fake_env)
+            proc = subprocess.Popen(
+                bridge_cmd(binary, url, args),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env.env,
+            )
+            proc.stdin.close()
+            return proc
+
+        def drain_stream(stream, chunks):
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    return
+                chunks.append(chunk)
+
+        def collect(proc, timeout=10):
+            chunks = []
+            reader = threading.Thread(target=drain_stream, args=(proc.stderr, chunks), daemon=True)
+            reader.start()
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            reader.join(timeout=5)
+            out = proc.stdout.read()
+            proc.stdout.close()
+            proc.stderr.close()
+            return code, out, b"".join(chunks)
+
+        proc = spawn_burst("clive-q", "burst-live", ["--debug"])
+        try:
+            code, out, err = collect(proc)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        checks.equal(err, burst_expected, "--debug reading client gets the 256 KiB burst complete and in order")
+        checks.equal(len(err), len(burst_expected), "--debug live queue preserves every burst byte")
+        checks.equal(out, b"", "--debug burst leaves stdout clean")
+        checks.equal(code, 0, "--debug burst bridge exits cleanly")
+
+        proc = spawn_burst("clate-q", "burst-live", ["--debug"])
+        try:
+            time.sleep(0.6)
+            code, out, err = collect(proc)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        checks.equal(err, burst_expected, "late reader still gets the complete 256 KiB burst in order")
+        checks.equal(len(err), len(burst_expected), "late reader loses nothing from the bounded queue")
+        checks.equal(code, 0, "late reader bridge exits cleanly")
+
+        proc = spawn_burst("cover-q", "overflow-live", ["--debug"], lines="26000")
+        try:
+            time.sleep(0.4)
+            code, out, err = collect(proc)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        checks.true(err.endswith(b"FINAL-OVERFLOW\n"), "overflow queue drops oldest and keeps the final text")
+        checks.equal(err.count(b"live output was dropped"), 1,
+                     "overflow queue writes exactly one dropped notice")
+        checks.true(err.count(noise_line) < 26000 and len(err) < 2 * 1024 * 1024,
+                    "overflow queue stays bounded")
+        checks.true(err.count(noise_line) > 12000, "overflow queue keeps the newest tail burst")
+
+        envnever = Env(root + "/cnever", fakebin, "burst-live")
+        proc = subprocess.Popen(
+            bridge_cmd(binary, url, ["--debug"]),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=envnever.env,
+        )
+        proc.stdin.close()
+        begin = time.monotonic()
+        try:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("bridge exits within the 2 second deadline while stderr is unread")
+            elapsed = time.monotonic() - begin
+            checks.true(elapsed < 4.0, "unread live stderr finishes within the 2 second deadline")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+
+        envfile = Env(root + "/cfile", fakebin, "burst-live")
+        stderr_path = Path(root) / "stderr-file.log"
+        with open(stderr_path, "wb") as stderr_file:
+            proc = subprocess.Popen(
+                bridge_cmd(binary, url, ["--debug"]),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                env=envfile.env,
+            )
+            proc.stdin.close()
+            try:
+                checks.equal(proc.wait(timeout=10), 0, "regular file stderr run exits cleanly")
+                flags_after = fcntl.fcntl(stderr_file.fileno(), fcntl.F_GETFL)
+                checks.equal(flags_after & os.O_NONBLOCK, 0, "regular file stderr O_NONBLOCK is restored")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                proc.stdout.close()
+        checks.equal(stderr_path.read_bytes(), burst_expected,
+                     "regular file stderr gets the complete burst and final marker")
+
+        envtwo = Env(root + "/ctwo", fakebin, "burst-reply", stdout=replay)
+        proc = subprocess.Popen(
+            bridge_cmd(binary, url, ["--debug"]),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=envtwo.env,
+        )
+        proc.stdin.close()
+        try:
+            combined = proc.stdout.read()
+            checks.equal(proc.wait(timeout=10), 0, "2>&1 stderr/stdout run exits cleanly")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+        reply_line = replay.encode() + b"\n"
+        checks.equal(len(combined), len(noise_line) * 4000 + len(reply_line) + len(b"FINAL-MARK\n"),
+                     "2>&1 delivers every stdout and stderr byte together")
+        checks.equal(combined.count(noise_line), 4000, "2>&1 keeps all 4000 noise lines")
+        checks.true(reply_line in combined and b"FINAL-MARK\n" in combined,
+                    "2>&1 keeps the stdout reply and final stderr marker")
+
+        envhooked = Env(root + "/chook", fakebin, "debug-exit255", stderr="HOOK-MARK")
+        proc = subprocess.Popen(
+            bridge_cmd(binary, url, ["--debug"]),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=envhooked.env,
+        )
+        try:
+            chunks = []
+            reader = threading.Thread(target=drain_stream, args=(proc.stderr, chunks), daemon=True)
+            reader.start()
+            checks.equal(proc.wait(timeout=5), 1, "open stdin abnormal exit exits 1")
+            reader.join(timeout=5)
+            hook_err = b"".join(chunks)
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        checks.true(b"HOOK-MARK\n" in hook_err, "bridge stderr marker is queued with ssh stderr")
+        checks.true(b"remote endpoint closed" in hook_err,
+                    "ulog bridge message routes through the live stderr queue")
 
         print("stage=ssh-live-and-debug", flush=True)
         envlive = Env(root + "/clive", fakebin, "live", stderr="LIVE-LINE")
@@ -405,7 +600,7 @@ def check_ssh_stderr(binary):
             checks.true(b"DEBUG-LIVE-MARK" in dbg2.read_bytes(),
                         "--debug logs ssh stderr without --silent")
 
-        print(f"PASS: {checks.count} assertions; ssh --silent capture, exit status, signal, 64 KiB cap, grandchild bound, live relay, --debug log", flush=True)
+        print(f"PASS: {checks.count} assertions; ssh --silent capture, exit status, signal, 64 KiB cap, grandchild bound, live queue/drop, regular file, 2>&1, --debug log", flush=True)
     return checks.count
 
 

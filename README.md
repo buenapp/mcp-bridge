@@ -197,9 +197,14 @@ mcp-bridge stdio+ssh://admin@host:2222/opt/bin/vnc-mcp-server --verbose
   a notice says when earlier output was dropped). Exit status 0, or ssh
   stopped by the bridge during a normal shutdown, writes nothing. With
   `--debug`, ssh's stderr is appended to the debug log whether or not
-  `--silent` is set; an unread stderr pipe never blocks the loop or stdout.
-  After ssh closes stdout, the bridge waits at most 2 seconds for its exit
-  and remaining stderr, then kills and reaps it.
+  `--silent` is set. Without `--silent`, `--debug` also queues live stderr
+  to preserve order while the client reads; if the client stops reading,
+  the live queue is bounded at 1 MiB, drops its oldest bytes so the final
+  text survives, and writes one notice that live output was dropped. The
+  debug log still receives every byte, stdout is never blocked, and an
+  unread stderr pipe never stalls the loop. After ssh closes stdout, the
+  bridge waits at most 2 seconds for its exit, remaining stderr and live
+  queue drain, then kills and reaps it.
 - `--ignore-tool` still filters `tools/list` both ways. HTTP-only flags
   (`--header`, `--oauth*`, `--transport`, ...) are rejected in this mode —
   there is no HTTP leg for them to act on.
