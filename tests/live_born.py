@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler
 
@@ -94,6 +95,8 @@ class Mock:
         self.large_sent = threading.Event()
         self.probe_seen = threading.Event()
         self.push_closed = [threading.Event(), threading.Event()]
+        self.accepted_post = threading.Event()
+        self.accepted_release = threading.Event()
         self.get_count = 0
         self.bridge = None
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -143,6 +146,10 @@ class Mock:
                 self.head(status, length=len(body), keep=keep, extra=extra)
                 self.wfile.write(body)
 
+            def reply_body(self, body, status=200, content_type="application/json", keep=False, extra=None):
+                self.head(status, content_type=content_type, length=len(body), keep=keep, extra=extra)
+                self.wfile.write(body)
+
             def chunk(self, data):
                 wire = f"{len(data):x};test=split\r\n".encode() + data + b"\r\n"
                 for start in range(0, len(wire), 13):
@@ -162,6 +169,12 @@ class Mock:
                     return
                 self.head(content_type="text/event-stream", extra={"Transfer-Encoding": "chunked"})
                 self.chunk(event(notification("notifications/message", {"data": f"push-{index + 1}"}), f"push-{index + 1}"))
+                if index == 1:
+                    mock.accepted_post.wait()
+                    mock.accepted_release.wait()
+                    self.chunk(event(result("accepted-202", {
+                        "content": [{"type": "text", "text": "after 202"}], "isError": False,
+                    }), "accepted-202"))
                 self.wfile.write(b"0\r\n\r\n")
                 conn.shutdown(socket.SHUT_WR)
                 if conn.recv(1) != b"":
@@ -244,6 +257,35 @@ class Mock:
                 elif rid == "until-close":
                     self.head()
                     self.wfile.write(encode(text_result(rid, "EOF delimited JSON")))
+                elif rid == "lf-body":
+                    self.reply_body(encode(text_result(rid, "lf complete")) + b"\n")
+                elif rid == "crlf-body":
+                    self.reply_body(encode(text_result(rid, "crlf complete")) + b"\r\n")
+                elif rid == "pretty-body":
+                    self.reply_body(
+                        b"{\n"
+                        b"  \"jsonrpc\": \"2.0\",\n"
+                        b"  \"id\": \"pretty-body\",\n"
+                        b"  \"result\": {\"content\": [{\"type\": \"text\", \"text\": \"pretty\"}], \"isError\": false}\n"
+                        b"}\n"
+                    )
+                elif rid == "sse-multi":
+                    self.head(content_type="text/event-stream", extra={"Transfer-Encoding": "chunked"})
+                    wire = (
+                        b"event: message\r\n"
+                        b"data: {\"jsonrpc\":\"2.0\",\"id\":\"sse-multi\",\r\n"
+                        b"data: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"multi\"}],\"isError\":false}}\r\n"
+                        b"\r\n"
+                    )
+                    self.chunk(wire)
+                    self.wfile.write(b"0\r\n\r\n")
+                elif rid == "empty-error":
+                    self.head(status=503, content_type="text/plain", length=0)
+                elif rid == "empty-ok":
+                    self.head(status=200, length=0)
+                elif rid == "accepted-202":
+                    self.reply(status=202)
+                    mock.accepted_post.set()
                 else:
                     self.reply(text_result(rid, obj["params"]["arguments"]["text"]))
 
@@ -264,6 +306,8 @@ class Mock:
         self.stopping.set()
         self.split_release.set()
         self.slow_release.set()
+        self.accepted_post.set()
+        self.accepted_release.set()
         with socket.create_connection(self.address):
             pass
         self.accept_thread.join()
@@ -301,13 +345,20 @@ class Client:
     def call(self, rid, text="local echo"):
         self.send(request(rid, "tools/call", {"name": "echo", "arguments": {"text": text}}))
 
-    def receive(self):
+    def receive_line(self):
         line = self.proc.stdout.readline()
         if not line:
             raise AssertionError("bridge stdout EOF before expected response: " + self.stderr.decode(errors="replace"))
         if not line.endswith(b"\n"):
             raise AssertionError("stdout response lacks newline")
-        return json.loads(line)
+        if line == b"\n" or line.strip() == b"":
+            raise AssertionError("empty stdout line between JSON-RPC messages")
+        if b"\r" in line:
+            raise AssertionError(f"raw CR in stdout line: {line!r}")
+        return line
+
+    def receive(self):
+        return json.loads(self.receive_line())
 
     def close(self):
         if self.proc.returncode is None:
@@ -372,9 +423,48 @@ def worker(binary):
             replies = [client.receive(), client.receive()]
             checks.equal(sum(obj == result("list", {"tools": [TOOL]}) for obj in replies), 1, "tools/list JSON response")
             checks.equal(sum(obj == notification("notifications/message", {"data": "push-2"}) for obj in replies), 1, "GET reconnect push")
+            client.call("accepted-202")
+            mock.accepted_post.wait()
+            time.sleep(0.3)
+            mock.accepted_release.set()
+            checks.equal(
+                client.receive_line(),
+                encode(result("accepted-202", {
+                    "content": [{"type": "text", "text": "after 202"}], "isError": False,
+                })) + b"\n",
+                "202 empty body waits for exactly one GET stream response line",
+            )
             mock.push_closed[1].wait()
             client.call("json", "caf\u00e9 / quoted \"value\" / newline\nend")
             checks.equal(client.receive(), text_result("json", "caf\u00e9 / quoted \"value\" / newline\nend"), "tools/call JSON round trip")
+
+            print("stage=single-line-server-payloads", flush=True)
+            client.call("lf-body")
+            checks.equal(client.receive_line(), encode(text_result("lf-body", "lf complete")) + b"\n",
+                         "body ending in LF emits one JSON line")
+            client.call("crlf-body")
+            checks.equal(client.receive_line(), encode(text_result("crlf-body", "crlf complete")) + b"\n",
+                         "body ending in CRLF emits one JSON line")
+            client.call("pretty-body")
+            checks.equal(
+                client.receive_line(),
+                b"{   \"jsonrpc\": \"2.0\",   \"id\": \"pretty-body\",   \"result\": "
+                b"{\"content\": [{\"type\": \"text\", \"text\": \"pretty\"}], \"isError\": false} }\n",
+                "pretty-printed body collapses to one exact JSON line",
+            )
+            client.call("sse-multi")
+            checks.equal(
+                client.receive_line(),
+                b"{\"jsonrpc\":\"2.0\",\"id\":\"sse-multi\", \"result\":"
+                b"{\"content\":[{\"type\":\"text\",\"text\":\"multi\"}],\"isError\":false}}\n",
+                "multi-line SSE data emits one exact JSON line",
+            )
+            client.call("empty-error")
+            checks.equal(client.receive(), transport_error("empty-error", "HTTP 503"),
+                         "empty error body still yields the request's transport error")
+            client.call("empty-ok")
+            checks.equal(client.receive(), transport_error("empty-ok", "MalformedResponse"),
+                         "empty successful body yields an error instead of hanging the request")
 
             print("stage=split-sse-and-typed-ids", flush=True)
             client.call("77")
@@ -454,8 +544,8 @@ def worker(binary):
                 checks.equal(attempts[1][4] != attempts[0][4], True, f"{rid} retry uses fresh socket")
                 checks.equal(attempts[0][3], attempts[1][3], f"{rid} retry preserves exact request")
             checks.equal(mock.attempts["peer-close"], 1, "fresh peer-close failure is not retried")
-            checks.equal(len(posts), 23, "exact upstream POST count including two notifications and retries")
-            print(f"PASS: {checks.count} assertions; JSON initialize/list/call, chunked split SSE, UTF-8, typed IDs, notifications, concurrent out-of-order multiplexing, 4 MiB backpressure, connection refusal, truncated headers/chunks, peer EOF/errors, keep-alive retry budget, GET reconnect/resume, session DELETE", flush=True)
+            checks.equal(len(posts), 30, "exact upstream POST count including two notifications and retries")
+            print(f"PASS: {checks.count} assertions; JSON initialize/list/call, single-line server payloads, chunked split SSE, UTF-8, typed IDs, notifications, concurrent out-of-order multiplexing, 4 MiB backpressure, connection refusal, truncated headers/chunks, peer EOF/errors, keep-alive retry budget, GET reconnect/resume, session DELETE", flush=True)
     finally:
         try:
             if client is not None:
